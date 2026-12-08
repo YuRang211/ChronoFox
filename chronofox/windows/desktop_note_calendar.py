@@ -8,11 +8,12 @@ import sys
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from subprocess import Popen
 from typing import TYPE_CHECKING
 
 try:
-    from PySide6.QtCore import QEvent, QLocale, QObject, QPoint, QRect, QRectF, Qt, QTimer, Signal
-    from PySide6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
+    from PySide6.QtCore import QEvent, QLocale, QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
+    from PySide6.QtGui import QColor, QFont, QFontInfo, QFontMetrics, QIcon, QPainter, QPainterPath, QPen, QPixmap
     from PySide6.QtWidgets import (
         QApplication,
         QFrame,
@@ -39,6 +40,7 @@ from chronofox.clock.alarms import ClockAlarmMixin
 from chronofox.core import app_constants, clock_domain
 from chronofox.core.app_config import (
     RecoveryNotice,
+    backup_snapshot,
     consume_recovery_notices,
     create_backup_archive,
     load_config,
@@ -85,7 +87,8 @@ from chronofox.core.holiday_cache import write_cache_file as write_holiday_cache
 from chronofox.core.holiday_country import detect_country_windows, resolve_country, resolve_language
 from chronofox.core.task_logic import naive_local_datetime
 from chronofox.detail_schedule import DetailScheduleWindow
-from chronofox.ui.app_i18n import TrMixin, translate
+from chronofox.ui.app_corners import corner, normalized_corner_style, sync_corner_style
+from chronofox.ui.app_i18n import TrMixin, normalize_language, translate
 from chronofox.ui.app_styles import (
     calendar_agenda_entries,
     calendar_bar_summary,
@@ -95,11 +98,12 @@ from chronofox.ui.app_styles import (
     calendar_layout_preset,
     calendar_text_summary,
     calendar_week_dates,
+    desktop_bar_height,
     desktop_cell_text_flow,
     holiday_name_rect,
     normalized_calendar_style,
 )
-from chronofox.ui.app_theme import contrast_text_color, prettify_holiday_name, resolve_calendar_theme, resolve_theme
+from chronofox.ui.app_theme import contrast_text_color, prettify_holiday_name, resolve_calendar_theme, resolve_note_theme, resolve_theme
 from chronofox.ui.app_ui import (
     app_font,
     clear_layout,
@@ -112,6 +116,7 @@ from chronofox.ui.app_ui import (
 from chronofox.ui.app_widgets import IconButton, RoundedContentFrame, RoundedWindow
 from chronofox.windows.global_hotkey import GlobalHotkeyController
 from chronofox.windows.immersive_ink import ImmersiveInkController
+from chronofox.windows.pending_items_window import PendingItemsWindow, PeriodHeading, bind_pending_drop
 from chronofox.windows.schedule_window import ScheduleWindow
 from chronofox.windows.tray_controller import TrayController
 from chronofox.windows.update_controller import UpdateController
@@ -135,6 +140,12 @@ class DayCell(QWidget):
     clicked = Signal(date)
     double_clicked = Signal(date)
     move_requested = Signal(date)
+    add_requested = Signal(date)
+    # (드래그를 시작한 날짜, 현재 포인터의 전역 좌표) — 어느 셀 위인지는 앱이 판정한다.
+    range_drag_moved = Signal(date, QPoint)
+    range_drag_finished = Signal(date, QPoint)
+
+    ADD_BUTTON_SIZE = 18
 
     def __init__(self, colors: dict[str, str]) -> None:
         super().__init__()
@@ -151,6 +162,9 @@ class DayCell(QWidget):
         self.state = "normal"
         self.hovered = False
         self.keyboard_focus = False
+        self.range_marked = False
+        self._press_pos: QPoint | None = None
+        self._range_dragging = False
         self.setCursor(Qt.PointingHandCursor)
         self.setMinimumHeight(86)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -181,16 +195,74 @@ class DayCell(QWidget):
         self.state = state
         self.update()
 
+    def add_button_rect(self) -> QRect:
+        size = self.ADD_BUTTON_SIZE
+        if self.style.get("date_alignment") == "right":
+            return QRect(6, 5, size, size)
+        return QRect(self.width() - size - 6, 5, size, size)
+
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.LeftButton:
-            self.keyboard_focus = False
-            self.clicked.emit(self.day)
-        super().mousePressEvent(event)
+        if event.button() != Qt.LeftButton:
+            super().mousePressEvent(event)
+            return
+        self.keyboard_focus = False
+        point = event.position().toPoint()
+        if self.hovered and self.add_button_rect().contains(point):
+            self.add_requested.emit(self.day)
+            event.accept()
+            return
+        self._press_pos = point
+        self._range_dragging = False
+        self.clicked.emit(self.day)
+        # 셀 드래그는 기간 선택이므로 창 이동용으로 부모에 넘기지 않는다.
+        event.accept()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._press_pos is not None and not event.buttons() & Qt.LeftButton:
+            # 놓기 이벤트를 받지 못한 드래그(창 전환·알림 창 등)가 남지 않게 한다.
+            self.cancel_range_drag()
+        if self._press_pos is not None and event.buttons() & Qt.LeftButton:
+            point = event.position().toPoint()
+            if not self._range_dragging and (point - self._press_pos).manhattanLength() >= QApplication.startDragDistance():
+                self._range_dragging = True
+            if self._range_dragging:
+                self.range_drag_moved.emit(self.day, event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton and self._press_pos is not None:
+            dragging = self._range_dragging
+            self._press_pos = None
+            self._range_dragging = False
+            if dragging:
+                self.range_drag_finished.emit(self.day, event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
+            # QWidget 기본 구현은 mousePressEvent를 다시 불러 두 번째 클릭이 드래그를
+            # 시작하므로, 더블클릭은 여기서 끝낸다.
+            self.cancel_range_drag()
             self.double_clicked.emit(self.day)
+            event.accept()
+            return
         super().mouseDoubleClickEvent(event)
+
+    def cancel_range_drag(self) -> None:
+        if self._press_pos is None and not self._range_dragging:
+            return
+        self._press_pos = None
+        self._range_dragging = False
+        self.update()
+
+    def event(self, event) -> bool:
+        if event.type() == QEvent.UngrabMouse:
+            self.cancel_range_drag()
+        return super().event(event)
 
     def keyPressEvent(self, event) -> None:
         self.keyboard_focus = True
@@ -233,7 +305,7 @@ class DayCell(QWidget):
         # build_ui가 style dict를 연결하기 전에도 안전하게 그릴 방어 기본값이다.
         today_style = style.get("today_style", "outline")
         tile = style.get("cell_tile", False)
-        tile_radius = style.get("tile_radius", 10)
+        tile_radius = corner(style.get("tile_radius", 10))
         tile_margin = style.get("tile_margin", 3)
         # 이머시브 잉크는 앱 테마가 아니라
         # ImmersiveInkController가 벽지 밝기로 고른 style["ink"]/"ink_soft"/"ink_faint"/
@@ -288,6 +360,16 @@ class DayCell(QWidget):
                 painter.drawRoundedRect(paint_rect, tile_radius, tile_radius)
             else:
                 painter.fillRect(rect, hover)
+
+        if self.range_marked:
+            mark = QColor(style.get("ink_accent", colors["accent"]) if ink_mode else colors["accent"])
+            mark.setAlpha(64)
+            if tile:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(mark)
+                painter.drawRoundedRect(paint_rect, tile_radius, tile_radius)
+            else:
+                painter.fillRect(rect, mark)
 
         if style.get("draw_grid", True):
             grid_color = QColor(colors["grid"])
@@ -411,6 +493,13 @@ class DayCell(QWidget):
                 hw = max(0, hw - max(0, date_x - 10))
                 hy = int(style["holiday_y"])
             holiday_rect = QRect(hx, hy, hw, hh)
+            add_rect = self.add_button_rect()
+            if self.hovered and holiday_rect.intersects(add_rect):
+                # 호버 중에는 + 버튼이 공휴일 이름을 가리지 않도록 버튼 쪽을 비운다.
+                if add_rect.center().x() > holiday_rect.center().x():
+                    holiday_rect.setRight(add_rect.left() - 4)
+                else:
+                    holiday_rect.setLeft(add_rect.right() + 4)
             holiday_align = (Qt.AlignLeft if halign == "left" else Qt.AlignRight) | Qt.AlignVCenter
             painter.drawText(
                 holiday_rect,
@@ -451,7 +540,7 @@ class DayCell(QWidget):
                 rect_bar = QRect(x, y, max(8, self.width() - x - right_margin), 15)
                 painter.setPen(Qt.NoPen)
                 painter.setBrush(color)
-                painter.drawRoundedRect(rect_bar, 2, 2)
+                painter.drawRoundedRect(rect_bar, corner(2), corner(2))
                 surface = QColor(bg or colors["cell"])
                 alpha = color.alphaF()
                 composite = tuple(
@@ -482,12 +571,12 @@ class DayCell(QWidget):
             painter.setFont(app_font(int(style.get("text_font_size", 8))))
             metrics = painter.fontMetrics()
             long_bars = self.plan_bars_full[:1]
-            bar_height = 10
+            bar_height = desktop_bar_height(metrics.height())
             plan = long_bars[0] if long_bars else None
             # CAL1: 막대 제목과 평문 줄이 같은 베이스라인 규약을 쓰도록 수직 흐름을
             # desktop_cell_text_flow()가 한 곳에서 계산한다(예전에는 rect 상단 기준과
             # 베이스라인 기준이 섞여 서로 겹쳤다).
-            title_baseline, y = desktop_cell_text_flow(
+            _title_baseline, y = desktop_cell_text_flow(
                 base_y,
                 bar_height=bar_height,
                 ascent=metrics.ascent(),
@@ -509,14 +598,28 @@ class DayCell(QWidget):
                 rect_bar = QRect(x, base_y, max(8, self.width() - x - right_margin), bar_height)
                 painter.setPen(Qt.NoPen)
                 painter.setBrush(color)
-                painter.drawRoundedRect(rect_bar, 2, 2)
+                painter.drawRoundedRect(rect_bar, corner(2), corner(2))
                 if plan.get("show_title"):
-                    painter.setPen(QColor(style.get("ink", colors["text"]) if ink_mode else colors["text"]))
-                    title_width = max(8, self.width() - text_x * 2)
+                    if ink_mode:
+                        title_color = QColor(style.get("ink", colors["text"]))
+                    else:
+                        # 반투명 막대가 셀 배경과 섞인 실제 색 위에서 대비를 고른다(bar 모드와 같은 규칙).
+                        surface = QColor(bg or colors["cell"])
+                        alpha = color.alphaF()
+                        composite = tuple(
+                            channel * alpha + base * (1 - alpha)
+                            for channel, base in zip(color.getRgb()[:3], surface.getRgb()[:3], strict=True)
+                        )
+                        title_color = QColor(contrast_text_color(composite))
+                    painter.setPen(title_color)
+                    title_left = max(rect_bar.left(), 0) + 4
+                    title_rect = QRect(
+                        title_left, base_y, max(8, min(rect_bar.right(), self.width()) - title_left - 3), bar_height,
+                    )
                     painter.drawText(
-                        text_x,
-                        title_baseline,
-                        metrics.elidedText(str(plan.get("title", "")), Qt.ElideRight, title_width),
+                        title_rect,
+                        Qt.AlignVCenter | Qt.AlignLeft,
+                        metrics.elidedText(str(plan.get("title", "")), Qt.ElideRight, title_rect.width()),
                     )
             visible_lines, visible_overflow = self.text_mode_summary(base_y)
             line_step = metrics.height() + 1
@@ -542,6 +645,26 @@ class DayCell(QWidget):
                 Qt.AlignRight | Qt.AlignVCenter,
                 f"+{visible_overflow}",
             )
+
+        if self.hovered and not self._range_dragging:
+            self._paint_add_button(painter, colors, style, ink_mode)
+
+    def _paint_add_button(self, painter: QPainter, colors: dict[str, str], style: dict, ink_mode: bool) -> None:
+        """마우스를 올린 셀에만 메모 추가 버튼을 그린다(누르면 add_requested)."""
+        button = QRectF(self.add_button_rect())
+        accent = QColor(style.get("ink_accent", colors["accent"]) if ink_mode else colors["accent"])
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(accent)
+        radius = corner(button.width() / 2)
+        painter.drawRoundedRect(button, radius, radius)
+        painter.setPen(QPen(QColor(contrast_text_color(accent.getRgb()[:3])), 1.6, Qt.SolidLine, Qt.RoundCap))
+        center = button.center()
+        arm = button.width() * 0.26
+        painter.drawLine(QPointF(center.x() - arm, center.y()), QPointF(center.x() + arm, center.y()))
+        painter.drawLine(QPointF(center.x(), center.y() - arm), QPointF(center.x(), center.y() + arm))
+        painter.restore()
 
     def _draw_ink_text(
         self,
@@ -588,7 +711,7 @@ class DayCell(QWidget):
         plan = self.plan_bars_full[0] if self.plan_bars_full else None
         _title_baseline, first_line = desktop_cell_text_flow(
             base_y,
-            bar_height=10,
+            bar_height=desktop_bar_height(metrics.height()),
             ascent=metrics.ascent(),
             line_height=metrics.height(),
             has_bar=plan is not None,
@@ -673,6 +796,7 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
         config = load_config()
         data = load_data(config)
         self.store = AppStore(config, data, save_config, save_data)
+        sync_corner_style(self.store)
         self.colors = resolve_theme(self.store)
         self.calendar_colors = resolve_calendar_theme(self.store, self.colors)
         super().__init__(self.colors)
@@ -697,12 +821,14 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
         self.quick_input_window: QuickInputWindow | None = None
         self.clock_tools_window = None
         self.calendar_quick_popover = None
+        self.calendar_range_span: tuple[date, date] | None = None
+        self._calendar_drag_span: tuple[date, date] | None = None
         self.holiday_cache: dict[int, dict[date, str]] = {}
         # None은 미조회, 빈 dict는 조회 완료를 뜻해 반복 디스크 읽기를 막는다.
         self._holiday_disk_cache: dict[str, dict[str, str]] | None = None
         self._holiday_lib_version: str | None = None
         self.force_quit = False
-        # 복원 뒤의 종료 flush가 옛 메모리로 복원본을 덮어쓰지 않도록 막는다.
+        # 복원 또는 명시적 편집 폐기 뒤에는 늦게 도착하는 창별 저장도 건너뛴다.
         self.skip_exit_flush = False
         # 컨트롤러 생성은 상태만 준비하며, 네트워크 요청은 사용자가 확인할 때만 시작한다.
         self.update_controller = UpdateController(self)
@@ -960,13 +1086,11 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
         today_button.clicked.connect(self.go_to_today)
 
         self.icon_buttons = [prev_button, next_button, menu_button, today_button, self.clock_tools_button]
-        self.month_label = QLabel("")
-        self.month_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.month_label = PeriodHeading(self)
         self.month_label.setFont(app_font(preset["month_font_size"], QFont.Weight(preset["month_font_weight"])))
-        self.month_meta_label = QLabel("", calendar_column)
+        self.month_meta_label = PeriodHeading(self)
         self.month_meta_label.setObjectName("calendarMonthMetadata")
         self.month_meta_label.setFont(app_font(preset["metadata_font_size"]))
-        self.month_meta_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.month_meta_label.setVisible(preset["header_mode"] == "editorial")
 
         self.search_input = QLineEdit()
@@ -1116,11 +1240,15 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
                 self.grid.addWidget(week_number, row + 1, 0)
             for col in range(7):
                 cell = DayCell(c)
+                bind_pending_drop(cell, self, lambda cell=cell: cell.day)
                 cell.setMinimumHeight(preset["cell_minimum_height"])
                 cell.style = self.cell_style
                 cell.clicked.connect(self.on_day_cell_clicked)
                 cell.double_clicked.connect(self.on_day_cell_double_clicked)
                 cell.move_requested.connect(self.on_calendar_key_navigation)
+                cell.add_requested.connect(self.on_day_cell_add_requested)
+                cell.range_drag_moved.connect(self.on_calendar_range_drag_moved)
+                cell.range_drag_finished.connect(self.on_calendar_range_drag_finished)
                 self.day_cells.append(cell)
                 self.grid.addWidget(cell, row + 1, col + column_offset)
         grid_frame_layout.addLayout(self.grid, 1)
@@ -1214,12 +1342,16 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
         menu = QMenu(self)
         menu.setAttribute(Qt.WA_TranslucentBackground, True)
         menu.setWindowFlags(menu.windowFlags() | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
-        menu.setStyleSheet(self.tray_menu_style())
+        menu.setStyleSheet(self.tray_controller.tray_menu_style(item_vertical_padding=3))
+        menu.ensurePolished()
         detail_action = menu.addAction(self.tr("menu.details", "세부 일정"))
         clock_action = menu.addAction(self.tr("menu.clock", "시계"))
         repeat_action = menu.addAction(self.tr("menu.todo", "해야 할 일"))
         menu.addSeparator()
         memo_action = menu.addAction(self.tr("menu.new_memo", "새 메모"))
+        if sys.platform == "win32" and not getattr(sys, "frozen", False):
+            test_memo = menu.addAction(self.tr("menu.test_memo", "테스트 메모"))
+            test_memo.triggered.connect(self.open_rust_test_memo)
         recall_memos_action = menu.addAction(self.tr("menu.recall_memos", "숨은 메모 불러오기"))
         settings_action = menu.addAction(self.tr("menu.settings", "설정"))
         menu.addSeparator()
@@ -1229,17 +1361,18 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
 
         opacity_widget = QWidget(menu)
         opacity_widget.setObjectName("calendarOpacityMenuControl")
+        menu_font_px = QFontInfo(menu.font()).pixelSize()
         opacity_widget.setStyleSheet(
             f"QWidget#calendarOpacityMenuControl {{ background: transparent; color: {self.colors['text']}; }}"
-            f"QLabel {{ background: transparent; color: {self.colors['text']}; }}"
+            f"QLabel {{ background: transparent; color: {self.colors['text']}; font-size: {menu_font_px}px; }}"
             "QSlider { background: transparent; }"
-            f"QSlider::groove:horizontal {{ height: 3px; background: {self.colors['panel2']}; border-radius: 1px; }}"
-            f"QSlider::sub-page:horizontal {{ background: {self.colors['accent']}; border-radius: 1px; }}"
+            f"QSlider::groove:horizontal {{ height: 3px; background: {self.colors['panel2']}; border-radius: {corner(1)}px; }}"
+            f"QSlider::sub-page:horizontal {{ background: {self.colors['accent']}; border-radius: {corner(1)}px; }}"
             f"QSlider::handle:horizontal {{ background: {self.colors['panel']}; border: 2px solid {self.colors['accent']}; "
-            "width: 12px; height: 12px; margin: -6px 0; border-radius: 7px; }}"
+            "width: 12px; height: 12px; margin: -6px 0; border-radius: 7px; }"
         )
         opacity_layout = QHBoxLayout(opacity_widget)
-        opacity_layout.setContentsMargins(22, 2, 10, 4)
+        opacity_layout.setContentsMargins(22, 1, 10, 1)
         opacity_layout.setSpacing(6)
         opacity_title = QLabel(self.tr("menu.opacity", "투명도"), opacity_widget)
         opacity_slider = QSlider(Qt.Horizontal, opacity_widget)
@@ -1347,6 +1480,7 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
     def event(self, event) -> bool:
         """달력 활성 상태와 화면 변경에 따른 표시를 갱신합니다."""
         if event.type() == QEvent.WindowDeactivate and hasattr(self, "calendar_selection_visible"):
+            self.cancel_calendar_range_drag()
             self.clear_calendar_selection()
         if event.type() == QEvent.ScreenChangeInternal and hasattr(self, "immersive_ink"):
             self.immersive_ink.request_recalc("screen_change")
@@ -1419,7 +1553,7 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
         c = self.calendar_colors
         return (
             f"QPushButton {{ color: {c['text']}; background: transparent; border: none; font-weight: 700; }}"
-            f"QPushButton:hover {{ background: {c.get('button_hover', c['panel2'])}; border-radius: 6px; }}"
+            f"QPushButton:hover {{ background: {c.get('button_hover', c['panel2'])}; border-radius: {corner(6)}px; }}"
         )
 
     def calendar_header_style(self) -> str:
@@ -1448,7 +1582,7 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
         return (
             f"QFrame#calendarHeader {{ background: {c.get('header', c['panel'])}; "
             f"border: 1px solid {c['border']}; border-bottom: none; "
-            f"border-top-left-radius: {self.radius}px; border-top-right-radius: {self.radius}px; }}"
+            f"border-top-left-radius: {corner(self.radius)}px; border-top-right-radius: {corner(self.radius)}px; }}"
         )
 
     def calendar_grid_style(self) -> str:
@@ -1479,7 +1613,7 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
         return (
             f"QFrame#calendarFooter {{ background: {c.get('header', c['panel'])}; "
             f"border: 1px solid {c['border']}; border-top: none; "
-            f"border-bottom-left-radius: {self.radius}px; border-bottom-right-radius: {self.radius}px; }}"
+            f"border-bottom-left-radius: {corner(self.radius)}px; border-bottom-right-radius: {corner(self.radius)}px; }}"
         )
 
     def calendar_search_style(self) -> str:
@@ -1494,14 +1628,14 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
             line = ink.get("ink", c["text"])
             return (
                 f"QLineEdit#calendarSearchInput {{ background: transparent; color: {line}; "
-                f"border: 1px solid {ink.get('chip', c['border'])}; border-radius: 6px; "
+                f"border: 1px solid {ink.get('chip', c['border'])}; border-radius: {corner(6)}px; "
                 "padding: 5px 10px; }}"
                 f"QLineEdit#calendarSearchInput:focus {{ border-color: {line}; }}"
                 f"QLineEdit#calendarSearchInput::placeholder {{ color: {ink.get('ink_faint', c['muted'])}; }}"
             )
         return (
             f"QLineEdit#calendarSearchInput {{ background: {c.get('input_bg', c['panel2'])}; color: {c['text']}; "
-            f"border: 1px solid {c.get('input_border', c['border'])}; border-radius: {getattr(self, 'layout_preset', {}).get('search_radius', 6)}px; "
+            f"border: 1px solid {c.get('input_border', c['border'])}; border-radius: {corner(getattr(self, 'layout_preset', {}).get('search_radius', 6))}px; "
             "padding: 5px 10px; }"
             f"QLineEdit#calendarSearchInput:focus {{ border-color: {c['accent']}; }}"
             f"QLineEdit#calendarSearchInput::placeholder {{ color: {c['muted']}; }}"
@@ -1580,24 +1714,17 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
         first_weekday = int(self.layout_preset["first_weekday"])
         if style == "weekboard":
             self.visible_month = self.calendar_anchor_day.replace(day=1)
-            self.month_label.setText(self.tr("settings.theme.calendar_style.weekboard", "위크보드 · 주간 + 할 일"))
+            self.update_period_heading()
             self.weekboard.refresh(self.calendar_anchor_day, self.selected_day, first_weekday)
             return
         if arrangement in ("center_week", "top_week"):
             days = calendar_dates_for_arrangement(arrangement, self.calendar_anchor_day, first_weekday)
             center_month = self.calendar_anchor_day.replace(day=1)
             self.visible_month = center_month
-            range_text = f"{days[0]:%m/%d}–{days[-1]:%m/%d}"
-            self.month_label.setText(f"{self.month_title_text(center_month)}  ·  {range_text}")
         else:
-            self.month_label.setText(self.month_title_text(self.visible_month))
             days = calendar_dates_for_arrangement("month", self.visible_month, first_weekday)
-        if self.layout_preset["header_mode"] == "editorial":
-            self.month_label.setText(self.tr(f"calendar.month.{self.visible_month.month}", str(self.visible_month.month)))
-            metadata = str(self.visible_month.year)
-            if arrangement in ("center_week", "top_week"):
-                metadata += f"  /  {days[0]:%m/%d}–{days[-1]:%m/%d}"
-            self.month_meta_label.setText(metadata)
+        week_range = f"{days[0]:%m/%d}–{days[-1]:%m/%d}" if arrangement in ("center_week", "top_week") else ""
+        self.update_period_heading(week_range)
         week_numbers = calendar_week_numbers(days)
         for index, label in enumerate(self.week_number_labels):
             if index < len(week_numbers):
@@ -1606,7 +1733,7 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
             else:
                 label.clear()
                 label.hide()
-        plan_bars_by_day = self.plan_bars_for_days(days)
+        plans_by_day, plan_bars_by_day = self.plan_service.calendar_plan_data(days)
         for index, cell in enumerate(self.day_cells):
             if index >= len(days):
                 cell.hide()
@@ -1627,7 +1754,7 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
                 arrangement == "month" and day.month != self.visible_month.month
             )
             if uses_desktop_cell_text:
-                day_plans = self.plans_for_day(day)
+                day_plans = plans_by_day[day]
                 lines, line_overflow = calendar_text_summary(
                     day_plans,
                     schedule,
@@ -1643,16 +1770,20 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
                 state = "today"
             elif day == self.selected_day and self.calendar_selection_visible:
                 state = "selected"
-            elif holiday:
+            elif holiday and not is_out_of_month:
+                # 이전·다음 달 날짜는 공휴일이어도 흐린 표시를 유지한다. 이름은 셀이 흐린 색으로 그린다.
                 state = "holiday"
             cell.set_data(
                 day, lines, state, holiday, plan_bars, line_overflow,
                 date_label=calendar_date_label(arrangement, day),
             )
+        # 강조는 셀 위젯이 아니라 날짜 범위에 묶여 있으므로 날짜가 바뀐 셀에 다시 맞춘다.
+        self.mark_calendar_range(getattr(self, "calendar_range_span", None))
         self.refresh_calendar_auxiliary()
 
     def on_day_cell_clicked(self, day: date) -> None:
         """날짜를 선택만 하고 별도 일정 창은 열지 않는다."""
+        self._calendar_drag_span = None
         self.selected_day = day
         self.calendar_selection_visible = True
         if normalized_calendar_style(self.store) == "weekboard":
@@ -1676,26 +1807,119 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
         self.render_calendar()
         self.open_calendar_quick_popover(day)
 
-    def open_calendar_quick_popover(self, day: date, text: str | None = "") -> None:
-        """날짜 셀에 붙는 비모달 빠른 입력 팝오버를 열거나 재배치한다."""
+    def on_day_cell_add_requested(self, day: date) -> None:
+        """셀의 + 버튼: 더블클릭 없이 그 날짜의 메모 입력을 바로 연다."""
+        self.on_day_cell_double_clicked(day)
+
+    def _visible_cell_at(self, global_pos: QPoint) -> DayCell | None:
+        for cell in self.day_cells:
+            if cell.isVisible() and cell.rect().contains(cell.mapFromGlobal(global_pos)):
+                return cell
+        return None
+
+    def _calendar_drag_range(self, anchor_day: date, global_pos: QPoint) -> tuple[date, date] | None:
+        target = self._visible_cell_at(global_pos)
+        if target is None:
+            return None
+        return min(anchor_day, target.day), max(anchor_day, target.day)
+
+    def mark_calendar_range(self, span: tuple[date, date] | None) -> None:
+        self.calendar_range_span = span
+        for cell in getattr(self, "day_cells", []):
+            marked = span is not None and span[0] <= cell.day <= span[1]
+            if cell.range_marked != marked:
+                cell.range_marked = marked
+                cell.update()
+
+    def cancel_calendar_range_drag(self) -> None:
+        """놓기 없이 끊긴 드래그를 정리한다. 열려 있는 기간 입력의 강조는 유지한다."""
+        for cell in getattr(self, "day_cells", []):
+            cell.cancel_range_drag()
+        self._calendar_drag_span = None
+        popover = self.calendar_quick_popover
+        if popover is None or not popover.isVisible() or not popover.is_range_mode:
+            self.mark_calendar_range(None)
+
+    def on_calendar_range_drag_moved(self, anchor_day: date, global_pos: QPoint) -> None:
+        span = self._calendar_drag_range(anchor_day, global_pos)
+        # 셀 사이 격자 위에서는 직전 범위를 유지해 강조가 깜빡이지 않게 한다.
+        if span is not None:
+            self._calendar_drag_span = span
+            self.mark_calendar_range(span)
+
+    def on_calendar_range_drag_finished(self, anchor_day: date, global_pos: QPoint) -> None:
+        """여러 날을 끌어 놓으면 그 기간의 막대형 일정 입력을 연다. 한 칸 안이면 무시한다."""
+        span = self._calendar_drag_range(anchor_day, global_pos) or self._calendar_drag_span
+        self._calendar_drag_span = None
+        if span is None or span[0] == span[1] or not self.open_calendar_range_popover(*span):
+            self.mark_calendar_range(None)
+
+    def _ensure_calendar_quick_popover(self):
         from chronofox.windows.calendar_quick_popover import CalendarQuickPopover
 
-        anchor = next((cell for cell in self.day_cells if cell.day == day), None)
-        if anchor is None:
-            return
         if self.calendar_quick_popover is None:
             self.calendar_quick_popover = CalendarQuickPopover(self, self)
+            self.calendar_quick_popover.closed.connect(lambda: self.mark_calendar_range(None))
         self.calendar_quick_popover.apply_theme()
-        self.calendar_quick_popover.open_for(day, anchor, text)
+        return self.calendar_quick_popover
+
+    def _calendar_cell_for(self, day: date) -> DayCell | None:
+        # 월간 정렬의 숨은 칸은 이전 날짜를 들고 있으므로 보이는 칸을 먼저 고른다.
+        cells = [cell for cell in self.day_cells if cell.day == day]
+        return next((cell for cell in cells if not cell.isHidden()), cells[0] if cells else None)
+
+    def open_calendar_quick_popover(self, day: date, text: str | None = "") -> None:
+        """날짜 셀에 붙는 비모달 빠른 입력 팝오버를 열거나 재배치한다."""
+        anchor = self._calendar_cell_for(day)
+        if anchor is None:
+            return
+        self.mark_calendar_range(None)
+        self._ensure_calendar_quick_popover().open_for(day, anchor, text)
+
+    def open_calendar_range_popover(self, start: date, end: date) -> bool:
+        """기간 일정 입력 팝오버를 기간의 마지막 셀 아래에 연다. 붙일 칸이 없으면 False."""
+        anchor = self._calendar_cell_for(end)
+        if anchor is None or anchor.isHidden():
+            anchor = self._calendar_cell_for(start) or anchor
+        if anchor is None:
+            return False
+        self.mark_calendar_range((start, end))
+        self._ensure_calendar_quick_popover().open_for_range(start, end, anchor)
+        return True
+
+    def calendar_quick_popover_snapshot(self) -> dict | None:
+        """설정 변경으로 화면을 다시 만들 때 열린 입력 초안(모드·기간·색 포함)을 보존한다."""
+        popover = self.calendar_quick_popover
+        if popover is None or not popover.isVisible():
+            return None
+        return {
+            "day": popover.day,
+            "text": popover.input.text(),
+            "range_end": popover.range_end,
+            "color": popover.selected_color,
+        }
+
+    def restore_calendar_quick_popover(self, snapshot: dict | None) -> None:
+        if not snapshot:
+            return
+        if snapshot["range_end"] is None:
+            self.open_calendar_quick_popover(snapshot["day"], snapshot["text"])
+            return
+        if self.open_calendar_range_popover(snapshot["day"], snapshot["range_end"]):
+            popover = self.calendar_quick_popover
+            popover.input.setText(snapshot["text"])
+            popover.select_color(snapshot["color"])
 
     def refresh_calendar_auxiliary(self) -> None:
         """현재 선택 날짜로 주간 스트립 또는 아젠다 패널 내용을 다시 만든다."""
         if self.week_strip is not None:
             weekday_keys = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
-            for index, day in enumerate(calendar_week_dates(self.selected_day)):
+            days = calendar_week_dates(self.selected_day)
+            plans_by_day, _ = self.plan_service.calendar_plan_data(days, include_bars=False)
+            for index, day in enumerate(days):
                 weekday = self.tr(f"calendar.weekday.{weekday_keys[index]}", weekday_keys[index])
                 self.week_day_labels[index].setText(f"{weekday} {day.day}")
-                entries = calendar_agenda_entries(self.plans_for_day(day), self.get_schedule(day))
+                entries = calendar_agenda_entries(plans_by_day[day], self.get_schedule(day))
                 self.week_event_labels[index].setText("\n".join(
                     f"{time_text} {title}".strip()
                     for time_text, title in entries[:2]
@@ -1724,6 +1948,31 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
                     line.setWordWrap(True)
                     self.agenda_items_layout.addWidget(line)
             self.agenda_items_layout.addStretch()
+
+    def update_period_heading(self, week_range: str = "") -> None:
+        month = self.visible_month
+        month_name = self.tr(f"calendar.month.{month.month}", str(month.month))
+        editorial = self.layout_preset["header_mode"] == "editorial"
+        year = self.tr("pending.year", "{year}년", year=month.year)
+        self.month_label.set_period(
+            year="" if editorial else year,
+            month=month_name,
+            suffix=f"  ·  {week_range}" if week_range and not editorial else "",
+            month_first=self._tr_language() == "en",
+        )
+        if editorial:
+            self.month_meta_label.set_period(
+                year=str(month.year), suffix=f"  /  {week_range}" if week_range else "",
+            )
+        panel = getattr(self, "pending_items_window", None)
+        if panel is not None:
+            panel.sync_period()
+
+    def toggle_pending_items(self, scope: str) -> None:
+        panel = getattr(self, "pending_items_window", None)
+        if panel is None:
+            panel = self.pending_items_window = PendingItemsWindow(self)
+        panel.toggle(scope)
 
     def month_title_text(self, month: date) -> str:
         """현재 언어에 맞는 '연 월' 제목 문자열을 반환합니다."""
@@ -1958,7 +2207,9 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
             self.timer_running = False
             self.timer_start_time = None
             self.timer_remaining_before_pause_ms = 0
-            self.show_alert(self.tr("timer.finished", "타이머가 끝났습니다."))
+            # 알람 팝업과 같은 큐로 보내 모달이 겹치지 않게 하고, 큐가 슬롯을 끝낸 뒤 띄운다
+            # (scheduler_timer 슬롯 안에서 모달을 열면 팝업 동안 알람 검사가 멈춘다).
+            self.enqueue_plain_alert(self.tr("timer.finished", "타이머가 끝났습니다."))
 
     def start_timer_ms(self, duration_ms: int) -> None:
         """지정한 밀리초 길이로 타이머를 시작합니다(위젯 없는 경로 — Quick Input 전용).
@@ -2210,6 +2461,20 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
         """새 메모 창을 만들고 엽니다."""
         self.window_manager.create_memo()
 
+    def open_rust_test_memo(self) -> None:
+        executable = app_constants.RUST_TEST_MEMO_EXE
+        note = app_constants.APP_DIR / "RustMemoTest" / "memo.txt"
+        colors = resolve_note_theme(self.store)
+        # 순서는 Rust 쪽 인자 해석과 짝이다(PROJECT §28). 앞 네 값은 이전 실행 파일과의 호환을 위해 고정한다.
+        keys = ("memo_bg", "memo_bar", "memo_text", "memo_hover", "memo_scroll_track", "memo_scroll_handle", "memo_scroll_handle_hover", "accent")
+        palette = [colors[key] for key in keys]
+        language = normalize_language(self._tr_language())
+        try:
+            Popen([str(executable), str(note), self.tr("menu.test_memo", "테스트 메모"), *palette, language])
+        except OSError:
+            logging.getLogger(__name__).exception("Rust test memo launch failed")
+            QMessageBox.warning(self, APP_NAME, self.tr("menu.test_memo_launch_failed", "테스트 메모를 열 수 없습니다."))
+
     def open_memo(self, memo_id: str, geometry: str | None = None) -> None:
         """기존 메모 창을 엽니다."""
         self.window_manager.open_memo(memo_id, geometry)
@@ -2226,21 +2491,21 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
         """메모 파일에 실제 내용이 있는지 확인합니다."""
         return self.memo_store.has_content(memo_id) or bool(self.store.get("memo_titles", {}).get(memo_id, "").strip())
 
-    def remember_open_memo(self, memo_id: str, geometry: str) -> None:
+    def remember_open_memo(self, memo_id: str, geometry: str, *, flush: bool = False) -> None:
         """열린 메모 창을 다음 실행 때 복원할 목록에 기록합니다."""
-        self.window_manager.remember_open_memo(memo_id, geometry)
+        self.window_manager.remember_open_memo(memo_id, geometry, flush=flush)
 
-    def forget_open_memo(self, memo_id: str) -> None:
+    def forget_open_memo(self, memo_id: str, *, flush: bool = False) -> None:
         """닫힌 메모 창을 복원 목록에서 제거합니다."""
-        self.window_manager.forget_open_memo(memo_id)
+        self.window_manager.forget_open_memo(memo_id, flush=flush)
 
     def persist_open_memos(self) -> None:
         """현재 열린 메모 창 목록을 저장합니다."""
         self.window_manager.persist_open_memos()
 
-    def persist_open_windows(self) -> None:
+    def persist_open_windows(self, *, include_hub_drafts: bool = True) -> None:
         """열린 창들의 상태(위치/내용)를 저장합니다."""
-        self.window_manager.persist_open_windows()
+        self.window_manager.persist_open_windows(include_hub_drafts=include_hub_drafts)
 
     def recall_hidden_memos(self) -> None:
         """숨겨졌던 메모 창들을 다시 불러옵니다."""
@@ -2253,6 +2518,26 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
         self.setWindowOpacity(value / 100)
         self.save()
 
+    def set_corner_style(self, style: str) -> None:
+        """앱 전체 모서리 모양을 저장하고 열린 창의 스타일을 다시 만든다.
+
+        반경은 스타일시트 생성 시점에 읽히므로 메인 달력은 언어 변경과 같은 방식으로 다시
+        조립하고, 나머지 창은 테마 재적용 경로를 그대로 탄다. 숨겨진 보조 창은 다시 열 때 반영된다.
+        """
+        requested = normalized_corner_style({"corner_style": style})
+        if normalized_corner_style(self.store) == requested and self.store.get("corner_style") == requested:
+            return
+        self.store.set("corner_style", requested)
+        sync_corner_style(self.store)
+        self.save()
+        if self.calendar_quick_popover is not None:
+            self.calendar_quick_popover.hide()
+        search_text = self.search_input.text() if hasattr(self, "search_input") else ""
+        self.build_ui()
+        if hasattr(self, "search_input"):
+            self.search_input.setText(search_text)
+        self.apply_theme()
+
     def set_calendar_style(self, style: str) -> None:
         """현재 프리셋 기하를 저장하고 다른 전체 달력 디자인을 즉시 적용한다."""
         current_style = normalized_calendar_style(self.store)
@@ -2262,9 +2547,7 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
 
         search_text = self.search_input.text() if hasattr(self, "search_input") else ""
         popover = self.calendar_quick_popover
-        reopen_popover = bool(popover is not None and popover.isVisible())
-        popover_day = popover.day if popover is not None else self.selected_day
-        popover_text = popover.input.text() if popover is not None else ""
+        popover_snapshot = self.calendar_quick_popover_snapshot()
         if popover is not None:
             popover.hide()
         current_geometry = geometry_string(self)
@@ -2300,11 +2583,8 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
         if requested == "immersive" and hasattr(self, "immersive_ink"):
             # 다음 이벤트 루프에서 계산해 전환 렌더링을 막지 않으며, 이미 계산했으면 no-op이다.
             QTimer.singleShot(0, self._ensure_immersive_ink_computed)
-        if reopen_popover:
-            QTimer.singleShot(
-                0,
-                lambda: self.open_calendar_quick_popover(popover_day, popover_text),
-            )
+        if popover_snapshot:
+            QTimer.singleShot(0, lambda: self.restore_calendar_quick_popover(popover_snapshot))
 
     def set_calendar_first_weekday(self, first_weekday: int) -> None:
         """시작 요일만 바꾸고 검색·선택·팝오버 초안·창 기하를 보존한다."""
@@ -2314,9 +2594,9 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
             return
         search_text = self.search_input.text()
         popover = self.calendar_quick_popover
-        reopen = bool(popover is not None and popover.isVisible())
-        day = popover.day if popover is not None else self.selected_day
-        text = popover.input.text() if popover is not None else ""
+        popover_snapshot = self.calendar_quick_popover_snapshot()
+        reopen = popover_snapshot is not None
+        day = popover_snapshot["day"] if reopen else self.selected_day
         if popover is not None:
             popover.hide()
         arrangement = normalized_calendar_arrangement(self.store)
@@ -2336,7 +2616,7 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
         self.render_calendar()
         self.store.save()
         if reopen:
-            QTimer.singleShot(0, lambda: self.open_calendar_quick_popover(day, text))
+            QTimer.singleShot(0, lambda: self.restore_calendar_quick_popover(popover_snapshot))
 
     def set_calendar_arrangement(self, arrangement: str) -> None:
         """디자인은 유지한 채 날짜 배치만 바꾸고 현재 입력 상태를 보존한다."""
@@ -2352,9 +2632,7 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
 
         search_text = self.search_input.text() if hasattr(self, "search_input") else ""
         popover = self.calendar_quick_popover
-        reopen_popover = bool(popover is not None and popover.isVisible())
-        popover_day = popover.day if popover is not None else self.selected_day
-        popover_text = popover.input.text() if popover is not None else ""
+        popover_snapshot = self.calendar_quick_popover_snapshot()
         if popover is not None:
             popover.hide()
 
@@ -2368,11 +2646,8 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
         self.search_input.setText(search_text)
         self.store.save()
         self.render_calendar()
-        if reopen_popover:
-            QTimer.singleShot(
-                0,
-                lambda: self.open_calendar_quick_popover(popover_day, popover_text),
-            )
+        if popover_snapshot:
+            QTimer.singleShot(0, lambda: self.restore_calendar_quick_popover(popover_snapshot))
 
     def set_startup(self, enabled: bool, show_message: bool = True) -> None:
         """Windows 시작 프로그램 등록 여부를 설정합니다."""
@@ -2401,14 +2676,22 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
             return False
         return startup_registration_enabled(legacy_paths=(STARTUP_PATH, LEGACY_STARTUP_PATH))
 
-    def create_backup(self, destination: Path) -> Path:
-        """현재 설정/데이터/메모를 zip 백업으로 만듭니다."""
+    def create_backup(self, destination: Path, *, run=None) -> Path:
+        """현재 설정/데이터/메모를 zip 백업으로 만듭니다.
+
+        ``run``을 주면 압축을 그 실행기(작업 스레드)에 맡깁니다. 열린 창 저장은 UI 스레드에서 먼저 끝냅니다.
+        """
         self.persist_open_windows()
-        return create_backup_archive(self.store, destination)
+        snapshot = backup_snapshot()
+
+        def task() -> Path:
+            return create_backup_archive(self.store, destination, snapshot=snapshot)
+
+        return run(task) if run is not None else task()
 
     def export_calendar_file(self, destination: Path) -> Path:
         """일정을 ICS 캘린더 파일로 내보냅니다."""
-        self.persist_open_windows()
+        self.window_manager.persist_open_schedules()
         return export_ics(self.data, destination)
 
     def apply_theme(self) -> FoxCalendarApp:
@@ -2514,6 +2797,9 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
             self.search_action.setIcon(self.search_icon())
         if self.calendar_quick_popover is not None:
             self.calendar_quick_popover.apply_theme()
+        panel = getattr(self, 'pending_items_window', None)
+        if panel is not None:
+            panel.apply_theme()
         if hasattr(self, "header_separator"):
             self.header_separator.setStyleSheet(f"background: {c['border']};")
         for button in getattr(self, "header_buttons", []):
@@ -2533,10 +2819,19 @@ class FoxCalendarApp(TrMixin, ClockAlarmMixin, RoundedWindow):
         for cell in self.day_cells:
             cell.update()
 
-    def closeEvent(self, event) -> None:
-        if not self.skip_exit_flush:
-            self.persist_open_windows()
+    def flush_for_exit(self, *, include_hub_drafts: bool = True) -> None:
+        """창을 숨기거나 종료하기 전에 저장합니다. 실패해도 종료 흐름은 끊지 않습니다."""
+        if self.skip_exit_flush:
+            return
+        try:
+            self.persist_open_windows(include_hub_drafts=include_hub_drafts)
             self.save()
+        except OSError:
+            # 열린 편집창은 내용을 유지하고, 사용자가 닫을 때 저장 실패를 묻는다.
+            logging.getLogger(__name__).exception("save while closing calendar failed")
+
+    def closeEvent(self, event) -> None:
+        self.flush_for_exit(include_hub_drafts=self.force_quit)
         if self.force_quit:
             self.store.unsubscribe("plans", self.render_calendar)
             self.store.unsubscribe("schedules", self.render_calendar)
@@ -2603,7 +2898,7 @@ def _run_application(app: QApplication) -> None:
     window = FoxCalendarApp()
     window_holder["window"] = window
     app.main_window = window  # type: ignore[attr-defined]
-    app.aboutToQuit.connect(window.persist_open_windows)
+    app.aboutToQuit.connect(window.flush_for_exit)
     # aboutToQuit에서 전역 단축키를 해제해 트레이 종료와 일반 종료를 모두 포괄한다.
     app.aboutToQuit.connect(window.global_hotkey.detach)
     app.aboutToQuit.connect(window.update_controller.shutdown)

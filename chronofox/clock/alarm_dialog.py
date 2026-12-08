@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from chronofox.core.app_constants import APP_NAME
+from chronofox.ui.app_corners import corner
 from chronofox.ui.app_design import chronofox_panel_colors
 from chronofox.ui.app_i18n import TrMixin
 from chronofox.ui.app_ui import add_soft_shadow, app_font
@@ -93,7 +94,7 @@ class AlarmEditorDialog(TrMixin, AlarmDialogStyleMixin, QDialog):
         card = QFrame()
         card.setObjectName("alarmDialogCard")
         card.setStyleSheet(
-            f"QFrame#alarmDialogCard {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 20px; }}"
+            f"QFrame#alarmDialogCard {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: {corner(20)}px; }}"
         )
         add_soft_shadow(card, c, blur=34, alpha=34)
         outer.addWidget(card)
@@ -162,7 +163,7 @@ class AlarmEditorDialog(TrMixin, AlarmDialogStyleMixin, QDialog):
         options = QFrame()
         options.setObjectName("alarmOptions")
         options.setStyleSheet(
-            f"QFrame#alarmOptions {{ background: {c['panel2']}; border: 1px solid {c['border']}; border-radius: 14px; }}"
+            f"QFrame#alarmOptions {{ background: {c['panel2']}; border: 1px solid {c['border']}; border-radius: {corner(14)}px; }}"
         )
         options_layout = QVBoxLayout(options)
         options_layout.setContentsMargins(14, 12, 14, 12)

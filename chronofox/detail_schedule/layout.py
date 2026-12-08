@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from functools import wraps
 
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QFont, QIcon
@@ -22,14 +23,29 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from chronofox.core.app_constants import APP_ICON_PATH, APP_NAME_EN, APP_VERSION
-from chronofox.core.clock_domain import next_alarm_occurrence
-from chronofox.core.search_logic import SearchResult, search_all
-from chronofox.core.task_logic import is_active
-from chronofox.core.todo_logic import days_until
+from chronofox.core.app_constants import APP_ICON_PATH, APP_NAME_EN
+from chronofox.core.search_logic import SearchIndex, SearchResult
+from chronofox.ui.app_corners import corner
 from chronofox.ui.app_ui import app_font, clear_layout
 
 from .widgets import HOUR_HEIGHT, DayHeader, ElidedLabel, MiniCalendar, SearchResultWidget, TimeGrid, _hex_to_rgb, _parse_dt, stroke_icon
+
+SEARCH_ROW_HEIGHT = 48
+SEARCH_RESULTS_MAX_HEIGHT = 268  # 달력·시간표가 가려지지 않도록 결과는 5행 높이까지만 차지한다.
+SEARCH_RESULT_BATCH = 30
+SEARCH_LOAD_MORE_MARGIN = SEARCH_ROW_HEIGHT * 2
+
+
+def _uses_plan_index(method):
+    """한 번의 갱신 안에서 일정 날짜를 한 번만 해석하도록 묶습니다."""
+
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self.plan_index_scope():
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
 
 # search_logic.SearchResult.kind와 같은 어휘를 사용한다.
 SEARCH_KIND_LABELS: dict[str, tuple[str, str]] = {
@@ -48,7 +64,6 @@ class DetailLayoutMixin:
         # 위젯 삭제 전에 표시 타이머와 외부 신호를 끊어 죽은 위젯 접근을 막는다.
         # 업데이트 controller는 앱 수명 동안 살아 있으므로 설정 섹션의 자식 위젯을
         # 지우기 전에 상태 신호를 끊는다. 설정을 다시 열면 새 위젯에 재연결된다.
-        previous_size = self.size()
         self.disconnect_update_controller()
         history = getattr(self, "task_history_popup", None)
         if history is not None:
@@ -70,6 +85,8 @@ class DetailLayoutMixin:
             "scroll_area",
             "tasks_box",
             "archive_box",
+            "archive_search",
+            "archive_editor",
             "today_box",
             "alarm_list",
             "next_alarm_label",
@@ -87,6 +104,8 @@ class DetailLayoutMixin:
             "settings_tab_buttons",
             "search_input",
             "search_results_box",
+            "main_frame",
+            "side_panel",
             "side_panel_layout",
             "upcoming_box",
             "upcoming_badge",
@@ -100,13 +119,15 @@ class DetailLayoutMixin:
 
         root.addWidget(self.build_sidebar())
         root.addWidget(self.build_main(), 1)
-        if self.section != "settings":
+        # 우측 패널은 주간 한눈에 보기와 선택한 할 일 상세에만 쓴다.
+        if self.section in {"week", "tasks"}:
             root.addWidget(self.build_side_panel())
         self.setStyleSheet(f"QLabel {{ color: {self.colors['text']}; }}")
-        self.apply_section_size(previous_size)
         self.refresh_events()
         if hasattr(self, "scroll_area"):
             self.scroll_area.verticalScrollBar().setValue(int(7.5 * HOUR_HEIGHT))
+        # 재빌드한 위젯이 손잡이 위에 쌓이므로 크기 변화가 없어도 다시 맨 위로 올린다.
+        self.position_resize_handle()
 
     def build_sidebar(self) -> QFrame:
         """세부 일정 창 좌측 사이드바를 구성합니다."""
@@ -116,7 +137,7 @@ class DetailLayoutMixin:
         frame.setFixedWidth(168)
         frame.setStyleSheet(
             f"QFrame#detailSidebar {{ background: {c['sidebar']}; border: none; border-right: 1px solid {c['border_soft']}; "
-            f"border-top-left-radius: {self.radius}px; border-bottom-left-radius: {self.radius}px; }}"
+            f"border-top-left-radius: {corner(self.radius)}px; border-bottom-left-radius: {corner(self.radius)}px; }}"
         )
         layout = QVBoxLayout(frame)
         layout.setContentsMargins(14, 20, 14, 18)
@@ -167,7 +188,7 @@ class DetailLayoutMixin:
         bg = c["panel2"] if active else "transparent"
         weight = "600" if active else "500"
         button.setStyleSheet(
-            f"QPushButton {{ background: {bg}; color: {color}; border: none; border-radius: 9px; "
+            f"QPushButton {{ background: {bg}; color: {color}; border: none; border-radius: {corner(9)}px; "
             f"text-align: left; padding: 0 11px; font-size: 12px; font-weight: {weight}; }}"
             f"QPushButton:hover {{ background: {c['hover']}; color: {c['text']}; }}"
         )
@@ -175,14 +196,11 @@ class DetailLayoutMixin:
 
     def build_main(self) -> QFrame:
         """세부 일정 창의 메인 영역을 구성합니다."""
-        c = self.colors
         frame = QFrame()
         frame.setObjectName("detailMain")
-        outer_corners = (
-            f"border-top-right-radius: {self.radius}px; border-bottom-right-radius: {self.radius}px;"
-            if self.section == "settings" else ""
-        )
-        frame.setStyleSheet(f"QFrame#detailMain {{ background: {c['bg']}; border: none; {outer_corners} }}")
+        self.main_frame = frame
+        self._main_rounded_right = None
+        self.apply_main_frame_corners(self.section != "week")
         layout = QVBoxLayout(frame)
         layout.setContentsMargins(20, 16, 20, 14)
         layout.setSpacing(14)
@@ -209,6 +227,21 @@ class DetailLayoutMixin:
         else:
             layout.addWidget(self.build_time_view(), 1)
         return frame
+
+    def apply_main_frame_corners(self, rounded_right: bool) -> None:
+        """우측 패널이 없을 때만 본문이 창의 오른쪽 둥근 모서리를 맡게 한다.
+
+        모서리 없는 사각 배경은 투명 창 모서리에 불투명 픽셀을 남긴다. 같은 상태로 다시
+        스타일을 지정하면 본문 전체가 재폴리시되므로 상태가 바뀔 때만 적용한다."""
+        frame = getattr(self, "main_frame", None)
+        if frame is None or self._main_rounded_right == rounded_right:
+            return
+        self._main_rounded_right = rounded_right
+        corners = (
+            f"border-top-right-radius: {corner(self.radius)}px; border-bottom-right-radius: {corner(self.radius)}px;"
+            if rounded_right else ""
+        )
+        frame.setStyleSheet(f"QFrame#detailMain {{ background: {self.colors['bg']}; border: none; {corners} }}")
 
     def build_time_view(self) -> QWidget:
         """시간대별(주간) 캘린더 뷰를 구성합니다."""
@@ -274,7 +307,7 @@ class DetailLayoutMixin:
         add_button.clicked.connect(self.add_plan)
         add_button.setStyleSheet(
             f"QPushButton {{ background: {c['pill']}; color: {c['pill_text']}; border: none; "
-            "border-radius: 9px; padding: 0 16px; font-weight: 700; }}"
+            f"border-radius: {corner(9)}px; padding: 0 16px; font-weight: 700; }}}}"
             f"QPushButton:hover {{ background: {c['accent']}; color: #ffffff; }}"
         )
 
@@ -286,7 +319,7 @@ class DetailLayoutMixin:
         today_button.clicked.connect(self.go_today)
         today_button.setStyleSheet(
             f"QPushButton {{ background: transparent; color: {c['muted']}; border: 1px solid {c['border']}; "
-            "border-radius: 8px; padding: 0 10px; font-weight: 600; }}"
+            f"border-radius: {corner(8)}px; padding: 0 10px; font-weight: 600; }}}}"
             f"QPushButton:hover {{ color: {c['text']}; }}"
         )
 
@@ -324,10 +357,20 @@ class DetailLayoutMixin:
         self.search_input.returnPressed.connect(self.refresh_search_results)
         layout.addWidget(self.search_input)
 
-        self.search_results_box = QVBoxLayout()
+        self._search_pending: list[SearchResult] = []
+        results_host = QWidget()
+        self.search_results_box = QVBoxLayout(results_host)
         self.search_results_box.setContentsMargins(2, 0, 2, 0)
         self.search_results_box.setSpacing(4)
-        layout.addLayout(self.search_results_box)
+        self.search_results_scroll = QScrollArea()
+        self.search_results_scroll.setWidgetResizable(True)
+        self.search_results_scroll.setFrameShape(QFrame.NoFrame)
+        self.search_results_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.search_results_scroll.setStyleSheet(self.scroll_style())
+        self.search_results_scroll.setWidget(results_host)
+        self.search_results_scroll.setVisible(False)
+        self.search_results_scroll.verticalScrollBar().valueChanged.connect(self._load_more_search_results)
+        layout.addWidget(self.search_results_scroll)
 
         self.refresh_search_results()
         return container
@@ -337,7 +380,7 @@ class DetailLayoutMixin:
         c = self.colors
         return (
             f"QLineEdit {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 9px; padding: 6px 10px; font-size: 12px; }}"
+            f"border-radius: {corner(9)}px; padding: 6px 10px; font-size: 12px; }}"
             f"QLineEdit:focus {{ border-color: {c['accent']}; }}"
         )
 
@@ -354,34 +397,57 @@ class DetailLayoutMixin:
             self.search_timer.stop()
         if not hasattr(self, "search_results_box"):
             return
+        self._search_pending = []
+        self.search_results_scroll.verticalScrollBar().setValue(0)
         clear_layout(self.search_results_box)
         query = self.search_input.text() if hasattr(self, "search_input") else self._search_query
         self._search_query = query
         if not query.strip():
+            self.search_results_scroll.setVisible(False)
             return
-        results = search_all(
+        if not hasattr(self, "_memo_search_index"):
+            self._memo_search_index = SearchIndex()
+        results = self._memo_search_index.search(
             query,
             schedules=self.app.store.schedules(),
             plans=self.app.store.plans(),
-            tasks=self.app.task_service.tasks(),
+            tasks=self.app.task_service.searchable_tasks(),
             memos=self.hub_search_memo_rows(),
         )
         if not results:
             empty = QLabel(self.tr("search.empty.none", "검색 결과가 없습니다."))
             empty.setStyleSheet(f"color: {self.colors['muted2']}; font-size: 11px; padding: 6px 4px;")
             self.search_results_box.addWidget(empty)
+            self._fit_search_results()
             return
-        for result in results:
+        self._search_pending = list(results)
+        self._append_search_rows()
+
+    def _append_search_rows(self) -> None:
+        # 결과 위젯 생성이 검색 비용의 대부분이라 보이는 만큼만 만든다.
+        batch = self._search_pending[:SEARCH_RESULT_BATCH]
+        del self._search_pending[:SEARCH_RESULT_BATCH]
+        for result in batch:
             self.search_results_box.addWidget(self.make_search_result_row(result))
+        self._fit_search_results()
+
+    def _fit_search_results(self) -> None:
+        # 방금 추가한 위젯은 아직 표시 전이라 레이아웃의 크기 힌트에서 0으로 계산된다.
+        box = self.search_results_box
+        widgets = [box.itemAt(index).widget() for index in range(box.count())]
+        content = sum(max(widget.minimumHeight(), widget.sizeHint().height()) for widget in widgets)
+        content += box.spacing() * max(0, len(widgets) - 1)
+        self.search_results_scroll.setFixedHeight(min(content, SEARCH_RESULTS_MAX_HEIGHT))
+        self.search_results_scroll.setVisible(True)
+
+    def _load_more_search_results(self, value: int) -> None:
+        bar = self.search_results_scroll.verticalScrollBar()
+        if self._search_pending and value >= bar.maximum() - SEARCH_LOAD_MORE_MARGIN:
+            self._append_search_rows()
 
     def hub_search_memo_rows(self) -> list[dict]:
-        """`search_logic.search_memos`에 넘길 메모 원본 목록을 만듭니다(SearchWindow의
-        `memo_search_rows()`와 같은 모양 — 두 화면이 같은 store/memo_store를 읽는다)."""
-        titles = self.app.store.get("memo_titles", {})
-        return [
-            {"id": memo_id, "title": titles.get(memo_id, ""), "content": self.app.memo_store.load(memo_id)}
-            for memo_id in self.app.memo_store.memo_ids()
-        ]
+        """Return searchable metadata and cached file contents."""
+        return self.app.memo_store.search_rows(self.app.store.get("memo_titles", {}))
 
     def make_search_result_row(self, result: SearchResult) -> QWidget:
         """검색 결과 한 줄을 만듭니다. 그리기는 SearchWindow의 `SearchResultWidget`을
@@ -392,7 +458,7 @@ class DetailLayoutMixin:
             label = self.tr("search.memo.untitled", "제목 없는 메모")
         preview = result.preview or label
         row = SearchResultWidget(self.tr(label_key, label_fallback), label, preview, self.colors)
-        row.setFixedHeight(48)
+        row.setFixedHeight(SEARCH_ROW_HEIGHT)
         row.setCursor(Qt.PointingHandCursor)
         row.mousePressEvent = lambda _event, r=result: self.open_search_result(r)  # type: ignore[assignment]
         return row
@@ -425,7 +491,7 @@ class DetailLayoutMixin:
         button.setIconSize(QSize(16, 16))
         button.setFixedSize(28, 28)
         button.setStyleSheet(
-            "QPushButton { background: transparent; border: none; border-radius: 7px; }"
+            f"QPushButton {{ background: transparent; border: none; border-radius: {corner(7)}px; }}"
             f"QPushButton:hover {{ background: {c['panel2']}; }}"
             f"QPushButton:focus {{ border: 1px solid {c['accent']}; }}"
         )
@@ -433,26 +499,27 @@ class DetailLayoutMixin:
         return button
 
     def build_side_panel(self) -> QFrame:
-        """우측 보조 패널(한눈에 보기/할 일 상세) 컨테이너를 구성합니다.
+        """주간 한눈에 보기 또는 선택한 할 일 상세를 담는 우측 패널 컨테이너를 만든다.
 
-        내용물은 이 프레임 생성 직후 build_ui()가 호출하는 refresh_events() ->
-        refresh_side_panel()이 채운다(D6 — 한눈에 보기 ↔ 할 일 상세 전환이 이 안에서
-        일어나므로, 내용 빌드는 refresh_side_panel()로 분리했다)."""
+        내용과 표시 여부는 build_ui()가 이어서 호출하는 refresh_events() ->
+        refresh_side_panel()이 정한다. 할 일은 항목을 선택한 동안만 패널을 보인다."""
         c = self.colors
         panel = QFrame()
+        self.side_panel = panel
         panel.setObjectName("detailSide")
         panel.setFixedWidth(216)
         panel.setStyleSheet(
             f"QFrame#detailSide {{ background: {c['bg']}; border: none; border-left: 1px solid {c['border_soft']}; "
-            f"border-top-right-radius: {self.radius}px; border-bottom-right-radius: {self.radius}px; }}"
+            f"border-top-right-radius: {corner(self.radius)}px; border-bottom-right-radius: {corner(self.radius)}px; }}"
         )
         self.side_panel_layout = QVBoxLayout(panel)
         self.side_panel_layout.setContentsMargins(14, 18, 14, 14)
         self.side_panel_layout.setSpacing(14)
         return panel
 
+    @_uses_plan_index
     def refresh_side_panel(self) -> None:
-        """우측 보조 패널 내용을 현재 상태(한눈에 보기 vs 할 일 상세, D6)에 맞게 다시 그립니다."""
+        """우측 패널을 주간 한눈에 보기 또는 선택한 할 일 상세로 다시 그리고 표시 여부를 맞춘다."""
         if not hasattr(self, "side_panel_layout"):
             return
         # 지우는 위젯의 포커스 해제가 편집 커밋→tasks 알림→재구성으로 중첩 호출될 수 있다.
@@ -466,65 +533,24 @@ class DetailLayoutMixin:
                 self._side_panel_refresh_pending = False
                 clear_layout(self.side_panel_layout)
                 self.mini_calendar = None
-                if self.section == "tasks" and self.selected_task is not None:
-                    self.build_task_detail_panel(self.side_panel_layout)
-                elif self.section != "week":
-                    self.build_context_panel(self.side_panel_layout)
-                else:
+                if self.section == "week":
                     self.build_glance_panel(self.side_panel_layout)
+                elif self.section == "tasks" and self.selected_task is not None:
+                    self.build_task_detail_panel(self.side_panel_layout)
                 if not self._side_panel_refresh_pending:
                     break
         finally:
             self._side_panel_refreshing = False
-
-    def build_context_panel(self, layout: QVBoxLayout) -> None:
-        """현재 섹션의 이미 저장된 항목에서 읽기 전용 요약을 만든다."""
-        c = self.colors
-        title = QLabel(self.tr("detail.quick_glance", "한눈에 보기"))
-        title.setFont(app_font(14, QFont.Bold))
-        layout.addWidget(title)
-        rows: list[str] = []
-        if self.section == "today":
-            upcoming = self.upcoming_plans(1)
-            if upcoming:
-                plan, start = upcoming[0]
-                rows.append(plan.get("title", "") or self.tr("detail.untitled", "(제목 없음)"))
-                rows.append(self.upcoming_when_text(start, plan.get("kind") == "long"))
-            else:
-                rows.append(self.tr("detail.upcoming.empty", "예정된 일정이 없습니다."))
-            count = sum(is_active(task) for task in self.task_mode_lists("all")[0])
-            rows.append(self.tr("detail.glance.today.tasks", "미완료 {count}개", count=count))
-        elif self.section == "tasks":
-            pending = [task for task in self.task_mode_lists("all")[0] if is_active(task)]
-            overdue = sum(1 for task in pending if task.get("recurrence") is None
-                          and (days_until(str(task.get("due") or ""), date.today()) or 0) < 0)
-            rows.append(self.tr("detail.glance.tasks.pending", "미완료 {count}개", count=len(pending)))
-            rows.append(self.tr("detail.glance.tasks.overdue", "기한 지남 {count}개", count=overdue))
-        elif self.section == "alarms":
-            best = next_alarm_occurrence(self.app.store.alarms(), datetime.now())
-            if best is None:
-                rows.append(self.tr("detail.glance.none", "없음"))
-            else:
-                day_text = self.upcoming_when_text(best, True)
-                rows.append(self.tr("clock.next_alarm", "다음 알람 · {day} {time}", day=day_text, time=f"{best:%H:%M}"))
-        elif self.section == "archive":
-            rows.append(self.tr("detail.glance.archive.total", "저장된 메모 {count}개", count=len(self.saved_memos())))
-            rows.append(self.tr("detail.glance.archive.open", "열린 메모 {count}개", count=len(getattr(self.app, "memo_windows", {}))))
-        elif self.section == "settings":
-            rows.append(f"{APP_NAME_EN} v{APP_VERSION}")
-            rows.append(self.tr("settings.info.local", "로컬 저장"))
-        for text in rows:
-            label = QLabel(text)
-            label.setWordWrap(True)
-            label.setFont(app_font(10))
-            label.setStyleSheet(f"color: {c['text_soft']};")
-            layout.addWidget(label)
-        layout.addStretch()
+        # 상세 빌드가 삭제된 할 일을 발견하면 선택을 비우므로 빌드 뒤에 판정한다.
+        shown = self.section == "week" or self.selected_task is not None
+        self.side_panel.setVisible(shown)
+        self.apply_main_frame_corners(not shown)
 
     def build_glance_panel(self, layout: QVBoxLayout) -> None:
         """"한눈에 보기" 패널 내용(미니 달력/다가오는 일정/요약 카드)을 채웁니다."""
         c = self.colors
         glance = QLabel(self.tr("detail.quick_glance", "한눈에 보기"))
+        glance.setObjectName("glanceTitle")
         glance.setFont(app_font(14, QFont.Bold))
         layout.addWidget(glance)
 
@@ -538,7 +564,7 @@ class DetailLayoutMixin:
         self.upcoming_badge = QLabel("")
         self.upcoming_badge.setFont(app_font(7, QFont.Bold))
         self.upcoming_badge.setStyleSheet(
-            f"QLabel {{ background: {c['panel2']}; color: {c['muted']}; border-radius: 5px; padding: 2px 7px; }}"
+            f"QLabel {{ background: {c['panel2']}; color: {c['muted']}; border-radius: {corner(5)}px; padding: 2px 7px; }}"
         )
         upcoming_head.addWidget(upcoming_label)
         upcoming_head.addStretch()
@@ -588,6 +614,7 @@ class DetailLayoutMixin:
         return card
 
     # 새로고침
+    @_uses_plan_index
     def refresh_events(self) -> None:
         """현재 뷰의 일정 표시를 다시 그립니다."""
         self.compute_days()
@@ -596,8 +623,6 @@ class DetailLayoutMixin:
             self.refresh_today_view()
         if self.section == "tasks":
             self.refresh_tasks_view()
-        if self.section == "archive":
-            self.refresh_archive_view()
         if hasattr(self, "day_header"):
             self.day_header.update()
         if hasattr(self, "all_day_layout"):
@@ -648,7 +673,7 @@ class DetailLayoutMixin:
         chip.setFixedHeight(24)
         chip.setStyleSheet(
             f"QPushButton {{ background: rgba({red},{green},{blue},0.18); color: {c['text']}; "
-            f"border: none; border-left: 3px solid rgb({red},{green},{blue}); border-radius: 6px; "
+            f"border: none; border-left: 3px solid rgb({red},{green},{blue}); border-radius: {corner(6)}px; "
             "padding: 2px 10px; font-weight: 600; }}"
         )
         start_day = (_parse_dt(plan.get("start", "")) or datetime.now()).date()

@@ -13,6 +13,7 @@ from datetime import date, datetime, timedelta
 
 from chronofox.core.calendar_arrangement import calendar_arrangement_spec
 from chronofox.core.wallpaper_luma import FALLBACK_INK, FALLBACK_SCRIM_ENABLED
+from chronofox.ui.app_corners import corner
 from chronofox.ui.app_theme import resolve_immersive_ink
 
 CALENDAR_STYLE_DEFAULT = "desktop"
@@ -262,14 +263,19 @@ def desktop_cell_text_flow(
     Qt 없이 단위 테스트로 고정하기 위해 순수 함수로 분리했다.
 
     - 막대가 없으면 첫 평문 줄은 기존과 같이 `base_y`(베이스라인)에서 시작한다.
-    - 막대가 있으면 막대 아래로 `gap`을 두고 제목/평문 줄을 차례로 내려 쌓는다.
+    - 제목은 막대 **안**에 세로 가운데로 그린다. 평문 줄은 제목 유무와 관계없이 막대
+      아래로 `gap`을 두고 시작해, 제목이 있는 첫 주와 제목 없는 연결 주의 높이가 같다.
     """
     if not has_bar:
         return base_y, base_y
-    first_baseline = base_y + bar_height + gap + ascent
-    if has_title:
-        return first_baseline, first_baseline + line_height
-    return first_baseline, first_baseline
+    descent = line_height - ascent
+    title_baseline = base_y + (bar_height + ascent - descent) // 2
+    return title_baseline, base_y + bar_height + gap + ascent
+
+
+def desktop_bar_height(line_height: int) -> int:
+    """desktop 셀 장기 일정 막대 높이. 제목 한 줄이 막대 안에 들어가도록 글자 높이에 맞춘다."""
+    return max(10, line_height + 2)
 
 
 def holiday_name_rect(width: int, date_alignment: str, date_width: int = 0) -> tuple[int, int, int, int, str]:
@@ -439,7 +445,7 @@ def thin_scrollbar_style(
     handle_margin_rule = f" margin: {handle_margin};" if handle_margin else ""
     return (
         f"QScrollBar:vertical {{ background: {track}; width: {width}px; margin: {bar_margin}; }}"
-        f"QScrollBar::handle:vertical {{ background: {handle}; min-height: 30px; border-radius: {radius}px;{handle_margin_rule} }}"
+        f"QScrollBar::handle:vertical {{ background: {handle}; min-height: 30px; border-radius: {corner(radius)}px;{handle_margin_rule} }}"
         f"QScrollBar::handle:vertical:hover {{ background: {hover}; }}"
         "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
         "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
@@ -462,7 +468,7 @@ def fancy_scrollbar_style(
     """
     return (
         f"QScrollBar:vertical {{ background: {track}; width: {width}px; margin: 13px 0 13px 0; }}"
-        f"QScrollBar::handle:vertical {{ background: {handle}; min-height: 28px; border-radius: 5px; margin: 1px 3px; }}"
+        f"QScrollBar::handle:vertical {{ background: {handle}; min-height: 28px; border-radius: {corner(5)}px; margin: 1px 3px; }}"
         f"QScrollBar::handle:vertical:hover {{ background: {hover}; }}"
         f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ background: {track}; height: 13px; subcontrol-origin: margin; }}"
         "QScrollBar::sub-line:vertical { subcontrol-position: top; }"

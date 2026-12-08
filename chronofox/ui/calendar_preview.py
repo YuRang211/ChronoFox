@@ -9,6 +9,7 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout
 
 from chronofox.core.app_constants import CALENDAR_PREVIEW_DIR
+from chronofox.ui.app_corners import corner
 from chronofox.ui.app_styles import CALENDAR_STYLE_KEYS
 from chronofox.ui.app_theme import THEMES
 from chronofox.ui.app_ui import app_font
@@ -52,7 +53,7 @@ class CalendarPreview(QFrame):
         colors = THEMES[theme]
         self.setStyleSheet(
             f"QFrame#calendarPreview {{ background: {colors['panel']}; "
-            f"border: 1px solid {colors['border']}; border-radius: 8px; }}"
+            f"border: 1px solid {colors['border']}; border-radius: {corner(8)}px; }}"
             f"QFrame#calendarPreview QLabel {{ background: transparent; border: none; color: {colors['text']}; }}"
         )
         for label in (self.caption, self.note):

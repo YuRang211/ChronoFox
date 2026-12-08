@@ -12,11 +12,18 @@ Qt import 없이 단위 테스트 가능해야 한다).
 
 from __future__ import annotations
 
+import logging
 import re
+from calendar import monthrange
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
 from enum import StrEnum
+
+from chronofox.core.native_core import NativeError
+from chronofox.core.native_core import backend as native_backend
+
+_log = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # 공개 타입
@@ -45,6 +52,8 @@ class Draft:
     period: str | None  # daily/weekly/monthly/yearly (RECURRING·TASK 기본값)
     duration_minutes: int | None  # TIMER 전용
     ambiguity_flags: frozenset[str]
+    recurrence_start: date | None = None
+    anchor_day: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -518,6 +527,28 @@ def parse(text: str, now: datetime) -> Draft:
 
     잘못된 명시 날짜는 원문을 날짜 없는 할 일로 보존하고 `invalid_date` 플래그로 경고한다.
     """
+    # App callers supply a naive local clock. Retain Python's behavior for other callers.
+    if type(text) is str and type(now) is datetime and now.tzinfo is None and (native := native_backend()) is not None:
+        try:
+            result = native.quick_input(text, now)
+            if result is not None:
+                kind, title, start, end, period, duration, flags = result
+                return _with_recurrence_date(
+                    Draft(Kind(kind), title, _from_native_stamp(start), _from_native_stamp(end), period, duration, frozenset(flags)), text, now
+                )
+        except (NativeError, TypeError, ValueError, OverflowError):
+            _log.warning("ChronoFox Rust quick input failed", exc_info=True)
+    return _parse_python(text, now)
+
+
+def _from_native_stamp(stamp: int | None) -> datetime | None:
+    if stamp is None:
+        return None
+    day, minute = divmod(stamp, 24 * 60)
+    return datetime.fromordinal(day) + timedelta(minutes=minute)
+
+
+def _parse_python(text: str, now: datetime) -> Draft:
     stripped = text.strip()
     try:
         draft = _classify(text, now)
@@ -544,6 +575,46 @@ def parse(text: str, now: datetime) -> Draft:
             duration_minutes=None,
             ambiguity_flags=frozenset({"invalid_date"}),
         )
+    return _with_recurrence_date(draft, text, now)
+
+
+def _with_recurrence_date(draft: Draft, text: str, now: datetime) -> Draft:
+    """Keep explicit recurrence dates through both Python and native parser paths."""
+    english_weekday = re.search(
+        r"\bevery\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|wed|thu|fri|sat|sun)\b",
+        text, re.IGNORECASE,
+    )
+    if english_weekday and "invalid_date" not in draft.ambiguity_flags:
+        draft = replace(draft, kind=Kind.RECURRING, period="weekly", start=None, end=None,
+                          title=(text[:english_weekday.start()] + text[english_weekday.start(1):]).strip())
+        draft = replace(draft, title=draft.title.strip(), ambiguity_flags=frozenset(
+            {"recurring_time_kept_in_title"} if _find_time_token(draft.title) else set()))
+    if draft.kind != Kind.RECURRING:
+        return draft
+    recurring = _find_recurring(text)
+    remainder = _remove_spans(text, [recurring.span]) if recurring else draft.title
+    if draft.period == "weekly" and (weekday := _WEEKDAY_RE.search(remainder)):
+        ko = weekday.group("wd_ko")
+        index = _WEEKDAY_KO[ko[0]] if ko else _WEEKDAY_EN[weekday.group("wd_en").lower()]
+        try:
+            start, _ = _resolve_weekday(index, now.date(), bool(weekday.group("nextweek")))
+        except OverflowError:
+            return replace(draft, ambiguity_flags=draft.ambiguity_flags | {"invalid_date"})
+        return replace(draft, recurrence_start=start)
+    if draft.period == "monthly":
+        day_match = re.search(
+            r"(?<!\d)(?P<day>\d{1,2})(?:일(?:에는|마다|에)?(?![가-힣])|(?:st|nd|rd|th)\b)",
+            remainder, re.IGNORECASE,
+        )
+        if day_match and 1 <= (anchor := int(day_match.group("day"))) <= 31:
+            year, month = now.year, now.month
+            start = date(year, month, min(anchor, monthrange(year, month)[1]))
+            if start < now.date():
+                if year == date.max.year and month == 12:
+                    return replace(draft, ambiguity_flags=draft.ambiguity_flags | {"invalid_date"})
+                year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+                start = date(year, month, min(anchor, monthrange(year, month)[1]))
+            return replace(draft, recurrence_start=start, anchor_day=anchor)
     return draft
 
 

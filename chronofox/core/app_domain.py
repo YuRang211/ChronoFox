@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import date, datetime
 from typing import TYPE_CHECKING
 
 from chronofox.core import app_config
+from chronofox.core.native_core import NativeError
+from chronofox.core.native_core import backend as native_backend
 from chronofox.core.task_logic import complete_task as _complete_task
 from chronofox.core.task_logic import (
     current_task_rows,
@@ -14,6 +17,7 @@ from chronofox.core.task_logic import (
     normalize_recurrence,
     normalize_task,
     normalize_task_list,
+    recurrence_available_on,
     task_series_history,
 )
 from chronofox.core.task_logic import due_task_reminders as _due_task_reminders
@@ -24,6 +28,18 @@ from chronofox.core.task_logic import smart_list_important as _smart_list_import
 from chronofox.core.task_logic import smart_list_my_day as _smart_list_my_day
 from chronofox.core.task_logic import smart_list_planned as _smart_list_planned
 from chronofox.core.task_logic import uncomplete_task as _uncomplete_task
+from chronofox.core.task_occurrences import (
+    PREVIEW_DAYS,
+    displaced_occurrences,
+    first_occurrence,
+    includes_occurrence,
+    occurrence_entries,
+    occurrence_history,
+    occurrence_identity,
+    parse_day,
+    project_occurrence,
+    project_pending,
+)
 from chronofox.core.todo_logic import TASK_PERIOD_CHOICES, normalize_step
 from chronofox.core.todo_logic import period_key as _period_key
 from chronofox.ui.app_i18n import translate
@@ -31,6 +47,9 @@ from chronofox.ui.app_theme import PLAN_LANE_COLORS
 
 if TYPE_CHECKING:
     from chronofox.windows.desktop_note_calendar import FoxCalendarApp
+
+
+_log = logging.getLogger(__name__)
 
 
 class PlanService:
@@ -52,22 +71,26 @@ class PlanService:
         current = schedules.get(day.isoformat(), "")
         if current == clean:
             return
+        key = day.isoformat()
         if clean:
-            schedules[day.isoformat()] = clean
+            schedules[key] = clean
         else:
-            schedules.pop(day.isoformat(), None)
-        app.save()
+            schedules.pop(key, None)
+        try:
+            app.save()
+        except OSError:
+            if current:
+                schedules[key] = current
+            else:
+                schedules.pop(key, None)
+            raise
         # 화면은 store 주제를 구독하므로 도메인 계층에서 직접 갱신하지 않는다.
         app.store.notify("schedules")
 
     # plan 조회 -----------------------------------------------------------
     def plans_for_day(self, day: date) -> list[dict]:
         """특정 날짜에 걸쳐 있는 계획 목록을 반환합니다."""
-        return [
-            plan
-            for plan in self.sorted_plans()
-            if self.plan_start_date(plan) <= day <= self.plan_end_date(plan)
-        ]
+        return self.calendar_plan_data([day], include_bars=False)[0][day]
 
     def sorted_plans(self) -> list[dict]:
         """계획 목록을 시작일 기준으로 정렬해 반환합니다."""
@@ -85,11 +108,15 @@ class PlanService:
 
     def plan_end_date(self, plan: dict) -> date:
         """계획의 종료 날짜를 반환합니다."""
+        return self._plan_end_from(plan, self.plan_start_date(plan))
+
+    @staticmethod
+    def _plan_end_from(plan: dict, start: date) -> date:
         try:
             end_day = date.fromisoformat(str(plan.get("end", plan.get("start", "")))[:10])
         except ValueError:
-            end_day = self.plan_start_date(plan)
-        return max(self.plan_start_date(plan), end_day)
+            return start
+        return max(start, end_day)
 
     def plan_bars_for_day(self, day: date) -> list[dict]:
         """특정 날짜에 그릴 계획 막대(bar) 정보를 계산합니다."""
@@ -97,75 +124,125 @@ class PlanService:
 
     def plan_bars_for_days(self, days: list[date]) -> dict[date, list[dict]]:
         """여러 날짜에 걸쳐 그릴 계획 막대(bar) 정보를 계산합니다."""
-        colors = PLAN_LANE_COLORS
-        target_days = set(days)
-        lane_ends: list[date] = []
-        lanes: dict[str, int] = {}
-        plan_rows: list[tuple[int, dict, date, date, str]] = []
-        for index, plan in enumerate(self.sorted_plans()):
-            start_day = self.plan_start_date(plan)
-            end_day = self.plan_end_date(plan)
-            plan_id = str(plan.get("id", id(plan)))
-            lane = next((idx for idx, lane_end in enumerate(lane_ends) if start_day > lane_end), None)
-            if lane is None:
-                lane = len(lane_ends)
-                lane_ends.append(end_day)
-            else:
-                lane_ends[lane] = end_day
-            lanes[plan_id] = lane
-            plan_rows.append((index, plan, start_day, end_day, plan_id))
+        return self.calendar_plan_data(days)[1]
 
-        bars_by_day: dict[date, list[dict]] = {day: [] for day in target_days}
-        for index, plan, start_day, end_day, plan_id in plan_rows:
-            title = plan.get("title", "")
-            # 시간 일정은 칩에 시작 시각을 함께 보여준다 (예: "09:00 회의").
-            if plan.get("kind") != "long":
-                start_hhmm = str(plan.get("start", ""))[11:16]
-                if start_hhmm:
-                    title = f"{start_hhmm} {title}".strip()
-            for day in target_days:
-                if not (start_day <= day <= end_day):
-                    continue
-                bars_by_day[day].append(
-                    {
+    def calendar_plan_data(
+        self, days: list[date], *, include_bars: bool = True,
+    ) -> tuple[dict[date, list[dict]], dict[date, list[dict]]]:
+        """Compute each visible date's plans and bars from one sorted snapshot."""
+        dates = sorted(set(days))
+        plans = list(self.app.store.plans())
+        ordinals = [day.toordinal() for day in dates]
+        rows = []
+        for plan in plans:
+            start = self.plan_start_date(plan)
+            rows.append((start.toordinal(), self._plan_end_from(plan, start).toordinal(),
+                         plan.get("title", ""), str(plan.get("id", id(plan)))))
+        native = native_backend()
+        matches = None
+        if native is not None and all(isinstance(row[2], str) for row in rows):
+            try:
+                matches = native.calendar(ordinals, rows, include_bars)
+            except (NativeError, UnicodeError) as error:
+                _log.warning("Rust calendar calculation failed: %s", error)
+        if matches is None:
+            matches = self._python_calendar_matches(ordinals, rows, include_bars)
+
+        plans_by_day: dict[date, list[dict]] = {}
+        bars_by_day: dict[date, list[dict]] = {}
+        colors = PLAN_LANE_COLORS
+        for day, ordinal, hits in zip(dates, ordinals, matches, strict=True):
+            plans_by_day[day] = [plans[index] for index, _, _ in hits]
+            bars: list[dict] = []
+            if include_bars:
+                for index, position, lane in hits:
+                    plan = plans[index]
+                    start, end, title, _ = rows[index]
+                    if plan.get("kind") != "long":
+                        hhmm = str(plan.get("start", ""))[11:16]
+                        if hhmm:
+                            title = f"{hhmm} {title}".strip()
+                    bars.append({
                         "title": title,
-                        "color": plan.get("color") or colors[index % len(colors)],
-                        "from_prev": day > start_day,
-                        "to_next": day < end_day,
-                        # 여러 주에 걸친 바는 각 주의 첫 칸(일요일)에도 제목을 반복해 알아볼 수 있게 한다.
-                        "show_title": day == start_day or (day > start_day and day.weekday() == 6),
-                        "lane": lanes.get(plan_id, 0),
+                        "color": plan.get("color") or colors[position % len(colors)],
+                        "from_prev": ordinal > start,
+                        "to_next": ordinal < end,
+                        "show_title": ordinal == start or (ordinal > start and day.weekday() == 6),
+                        "lane": lane,
                         "kind": plan.get("kind"),
-                    }
-                )
-        return bars_by_day
+                    })
+            bars_by_day[day] = bars
+        return plans_by_day, bars_by_day
+
+    @staticmethod
+    def _python_calendar_matches(days: list[int], rows: list[tuple], include_lanes: bool) -> list[list[tuple]]:
+        ordered = sorted(range(len(rows)), key=lambda index: rows[index][:3])
+        lane_ends: list[int] = []
+        lanes: dict[str, int] = {}
+        if include_lanes:
+            for index in ordered:
+                start, end, _, plan_id = rows[index]
+                lane = next((i for i, last in enumerate(lane_ends) if start > last), len(lane_ends))
+                if lane == len(lane_ends):
+                    lane_ends.append(end)
+                else:
+                    lane_ends[lane] = end
+                lanes[plan_id] = lane
+        return [
+            [(index, position, lanes.get(rows[index][3], 0))
+             for position, index in enumerate(ordered)
+             if rows[index][0] <= day <= rows[index][1]]
+            for day in days
+        ]
 
     # plan 변경 -----------------------------------------------------------
     def add_plan(self, plan: dict) -> None:
         """새 계획을 추가하고 저장합니다."""
         app = self.app
-        app.store.plans().append(plan)
-        app.save()
+        plans = app.store.plans()
+        plans.append(plan)
+        try:
+            app.save()
+        except Exception:
+            # 실패한 추가를 메모리에 남기면 재시도 때 같은 계획이 두 번 저장된다.
+            if plans and plans[-1] is plan:
+                plans.pop()
+            else:
+                plans[:] = [item for item in plans if item is not plan]
+            raise
         app.store.notify("plans")
 
     def update_plan(self, updated_plan: dict) -> None:
         """기존 계획 내용을 수정하고 저장합니다."""
+        if app_config.runtime_saves_blocked():
+            raise OSError("Profile is read-only")
         app = self.app
         plans = app.store.plans()
+        previous = list(plans)
         for index, plan in enumerate(plans):
             if plan.get("id") == updated_plan.get("id"):
                 plans[index] = updated_plan
                 break
-        app.save()
+        try:
+            app.save()
+        except Exception:
+            plans[:] = previous
+            raise
         app.store.notify("plans")
 
     def delete_plan(self, plan_id: str) -> None:
         """계획을 삭제하고 저장합니다."""
+        if app_config.runtime_saves_blocked():
+            raise OSError("Profile is read-only")
         app = self.app
-        app.store.plans()[:] = [
-            plan for plan in app.store.plans() if plan.get("id") != plan_id
-        ]
-        app.save()
+        plans = app.store.plans()
+        previous = list(plans)
+        plans[:] = [plan for plan in plans if plan.get("id") != plan_id]
+        try:
+            app.save()
+        except Exception:
+            plans[:] = previous
+            raise
         app.store.notify("plans")
 
     def find_plan(self, plan_id: str) -> dict | None:
@@ -268,13 +345,44 @@ class TaskService:
         """전체 목록(task_lists) 메타데이터(live 참조)를 반환합니다."""
         return self.app.store.task_lists()
 
-    def current_tasks(self, today: date | None = None) -> list[dict]:
-        """Current recurring rows, including a check held until the next occurrence."""
-        return current_task_rows(self.tasks(), today or date.today())
+    def current_tasks(self, today: date | None = None, *, prefer_pending: bool = False) -> list[dict]:
+        """Choose a pending occurrence or the prior checked row for each series."""
+        return current_task_rows(self.tasks(), today or date.today(), prefer_pending=prefer_pending)
+
+    def occurrence_rows(
+        self, today: date | None = None, *, from_day: date | None = None, through: date | None = None,
+    ) -> list[dict]:
+        today = today or date.today()
+        end = through or date.fromordinal(min(date.max.toordinal(), today.toordinal() + PREVIEW_DAYS))
+        return [
+            row
+            for task in self.current_tasks(today, prefer_pending=True)
+            if _task_is_active(task)
+            for row in project_pending(task, from_day or today, end, include_overdue=from_day is None)
+        ]
+
+    def searchable_tasks(self) -> list[dict]:
+        """Index real tasks and saved occurrences without repeating template text on every future date."""
+        tasks = self.tasks()
+        saved = (
+            project_occurrence(task, day)
+            for task in tasks
+            for key in occurrence_entries(task)
+            if (day := parse_day(key)) is not None
+        )
+        return [*tasks, *(row for row in saved if row is not None)]
 
     def completion_history(self, task_id: str) -> list[dict]:
         """Read linked completion snapshots without modifying the profile."""
-        return task_series_history(self.tasks(), task_id)
+        series_id, _ = occurrence_identity(task_id) or (task_id, None)
+        tasks = self.tasks()
+        history = task_series_history(tasks, series_id)
+        # A legacy history row may lead to a series that now uses projected occurrences.
+        related = {series_id}
+        related.update(task.get("next_instance_id") for task in history if task.get("next_instance_id"))
+        history.extend(snapshot for task in tasks if task.get("id") in related
+                       for snapshot in occurrence_history(task))
+        return _smart_list_completed(history)
 
     def set_complete(self, task_id: str, checked: bool) -> dict | None:
         """Apply an explicit completion state; stale duplicate requests are no-ops."""
@@ -292,7 +400,64 @@ class TaskService:
         for task in self.app.store.tasks():
             if task.get("id") == task_id:
                 return task
+        identity = occurrence_identity(task_id)
+        if identity is not None:
+            series_id, original = identity
+            series = next((task for task in self.tasks() if task.get("id") == series_id), None)
+            if series is not None:
+                return project_occurrence(series, original)
         return None
+
+    def _save_occurrence(self, task: dict, entry: dict) -> dict | None:
+        series_id, original = occurrence_identity(task["id"])
+        tasks = self.tasks()
+        for index, series in enumerate(tasks):
+            if series.get("id") != series_id:
+                continue
+            entries = {**occurrence_entries(series)}
+            key = original.isoformat()
+            if entry:
+                entries[key] = entry
+            else:
+                entries.pop(key, None)
+            updated = {**series, "occurrences": entries}
+            self.app.store.save_task_occurrences([*tasks[:index], updated, *tasks[index + 1:]])
+            return project_occurrence(updated, original)
+        return None
+
+    def _occurrence_entry(self, task: dict) -> dict:
+        series_id, original = occurrence_identity(task["id"])
+        series = self.find_task(series_id)
+        entry = occurrence_entries(series).get(original.isoformat(), {}) if series else {}
+        return dict(entry) if isinstance(entry, dict) else {}
+
+    @staticmethod
+    def _independent_occurrence(row: dict) -> dict:
+        return {
+            **row, "id": uuid.uuid4().hex, "series_id": None, "completed_at": None,
+            "due": row["recurrence"]["start_date"], "recurrence": None,
+        }
+
+    def _update_occurrence(self, task: dict, fields: dict) -> dict | None:
+        allowed = {"text", "notes", "important", "my_day_date", "list_id", "steps", "occurrence_date"}
+        changes = {key: value for key, value in fields.items() if key in allowed}
+        if "steps" in changes:
+            changes["steps"] = [normalize_step(dict(step)) for step in changes["steps"] or []]
+        if "occurrence_date" in changes and parse_day(changes["occurrence_date"]) is None:
+            return None
+        previous_date = task["recurrence"]["start_date"]
+        changes = {key: value for key, value in changes.items()
+                   if value != (previous_date if key == "occurrence_date" else task.get(key))}
+        if not changes:
+            return task
+        entry = self._occurrence_entry(task)
+        entry["changes"] = {**entry.get("changes", {}), **changes}
+        if "completed" in entry:
+            edited = {key: value for key, value in changes.items() if key != "occurrence_date"}
+            if "occurrence_date" in changes:
+                edited["recurrence"] = {**task["recurrence"], "start_date": changes["occurrence_date"]}
+            entry["completed"] = {**entry["completed"], **edited}
+        return self._save_occurrence(task, entry)
 
     def find_task_list(self, list_id: str) -> dict | None:
         """id로 목록(task_lists)을 찾아 반환합니다."""
@@ -320,7 +485,8 @@ class TaskService:
 
     def smart_list_completed(self) -> list[dict]:
         """완료된 task, 최근 완료순."""
-        return _smart_list_completed(self.app.store.tasks())
+        tasks = self.tasks()
+        return _smart_list_completed([*tasks, *(row for task in tasks for row in occurrence_history(task))])
 
     # 쓰기 (잠금 시 no-op) -------------------------------------------------
     def add_task(
@@ -366,10 +532,21 @@ class TaskService:
                 "recurrence": task_recurrence,
             }
         )
-        app.store.tasks().append(task)
-        app.save()
+        tasks = app.store.tasks()
+        tasks.append(task)
+        try:
+            app.save()
+        except Exception:
+            tasks[:] = [item for item in tasks if item is not task]
+            raise
         app.store.notify("tasks")
         return task
+
+    def displaced_occurrence_count(self, task_id: str, recurrence: dict | None) -> int:
+        series = self.find_task(task_id)
+        if series is None or series.get("recurrence") == recurrence:
+            return 0
+        return sum(1 for _ in displaced_occurrences(series, {**series, "recurrence": recurrence}))
 
     def update_task(self, task_id: str, **fields) -> dict | None:
         """기존 task의 §4 스키마 필드 일부를 갱신합니다. 스키마 밖의 키는 무시합니다.
@@ -383,10 +560,14 @@ class TaskService:
         task = self.find_task(task_id)
         if task is None:
             return None
+        if task.get("series_id") and occurrence_identity(task_id) is not None:
+            return self._update_occurrence(task, fields)
         allowed = {
             "text", "notes", "due", "remind_at", "important",
             "my_day_date", "list_id", "steps", "order", "recurrence",
         }
+        managed = bool(occurrence_entries(task))
+        updated = dict(task)
         for key, value in fields.items():
             if key not in allowed:
                 continue
@@ -394,8 +575,26 @@ class TaskService:
                 value = [normalize_step(dict(step)) for step in value]
             if key == "recurrence" and value is not None:
                 value = normalize_recurrence(dict(value))
-            task[key] = value
-        self.app.save()
+            updated[key] = value
+        if managed:
+            detached = []
+            if task.get("recurrence") != updated.get("recurrence"):
+                entries = dict(occurrence_entries(task))
+                for key, row in displaced_occurrences(task, updated):
+                    entries.pop(key)
+                    detached.append(self._independent_occurrence(row))
+                updated["occurrences"] = entries
+            tasks = [updated if item is task else item for item in self.tasks()]
+            self.app.store.save_task_occurrences([*tasks, *detached])
+            return updated
+        previous = dict(task)
+        task.update(updated)
+        try:
+            self.app.save()
+        except Exception:
+            task.clear()
+            task.update(previous)
+            raise
         self.app.store.notify("tasks")
         return task
 
@@ -404,6 +603,14 @@ class TaskService:
         if self.locked():
             return False
         tasks = self.app.store.tasks()
+        target = next((task for task in tasks if task.get("id") == task_id), None)
+        if target is not None and occurrence_entries(target):
+            snapshots = [
+                {**row, "series_id": None, "recurrence": None, "due": row["recurrence"]["start_date"]}
+                for row in occurrence_history(target)
+            ]
+            self.app.store.save_task_occurrences([*(task for task in tasks if task is not target), *snapshots])
+            return True
         before = len(tasks)
         tasks[:] = [task for task in tasks if task.get("id") != task_id]
         if len(tasks) == before:
@@ -442,7 +649,35 @@ class TaskService:
         if is_upcoming(task, today):
             return None
 
+        if task.get("series_id") and occurrence_identity(task_id) is not None:
+            entry = self._occurrence_entry(task)
+            if _task_is_active(task):
+                entry.pop("reopened", None)
+                # Store the occurrence's content once, without duplicating the growing series history.
+                entry["completed"] = {
+                    **task, "completed_at": now.isoformat(),
+                    "recurrence": {**task["recurrence"], "streak_keys": []},
+                }
+            else:
+                series_id, original = occurrence_identity(task_id)
+                series = self.find_task(series_id)
+                if series is not None and not includes_occurrence(series, original):
+                    # The completed snapshot can outlive its original repeat rule.
+                    detached = self._independent_occurrence(task)
+                    remaining = dict(occurrence_entries(series))
+                    remaining.pop(original.isoformat())
+                    updated = {**series, "occurrences": remaining}
+                    self.app.store.save_task_occurrences([
+                        *(updated if item is series else item for item in tasks), detached,
+                    ])
+                    return detached
+                entry.pop("completed", None)
+                entry["reopened"] = True
+            return self._save_occurrence(task, entry)
+
         if _task_is_active(task):
+            if occurrence_entries(task) and (first := first_occurrence(task)) is not None:
+                return self.set_complete(first["id"], True)
             completed, next_instance = _complete_task(task, today, now)
             completed.pop("next_instance_id", None)
             if next_instance is not None:
@@ -463,6 +698,12 @@ class TaskService:
             next_instance = self.find_task(next_instance_id) if next_instance_id else None
             reverted, result_next, _reverted_flag = _uncomplete_task(task, next_instance, today)
             reverted.pop("next_instance_id", None)
+            if next_instance is not None and occurrence_entries(next_instance):
+                # The child owns newer edits and the cadence. Undo only the legacy dated item.
+                scheduled = recurrence_available_on(task)
+                reverted.update(recurrence=None, due=scheduled.isoformat() if scheduled else task.get("due"))
+                self.app.store.save_task_occurrences([reverted if item is task else item for item in tasks])
+                return reverted
             if result_next is None and next_instance is not None:
                 # 재생성분이 완료 시점 그대로(무변경)라 제거 대상(§4 규칙 11).
                 tasks[:] = [t for t in tasks if t.get("id") != next_instance.get("id")]
@@ -484,6 +725,8 @@ class TaskService:
         if task is None:
             return None
         today_iso = date.today().isoformat()
+        if task.get("series_id"):
+            return self.update_task(task_id, my_day_date=None if task.get("my_day_date") == today_iso else today_iso)
         task["my_day_date"] = None if task.get("my_day_date") == today_iso else today_iso
         self.app.save()
         self.app.store.notify("tasks")
@@ -496,6 +739,8 @@ class TaskService:
         task = self.find_task(task_id)
         if task is None:
             return None
+        if task.get("series_id"):
+            return self.update_task(task_id, important=not bool(task.get("important")))
         task["important"] = not bool(task.get("important"))
         self.app.save()
         self.app.store.notify("tasks")
@@ -561,8 +806,11 @@ class TaskService:
         task = self.find_task(task_id)
         if task is None:
             return False
+        step = normalize_step({"id": uuid.uuid4().hex, "text": text, "done": False})
+        if task.get("series_id"):
+            return self.update_task(task_id, steps=[*(task.get("steps") or []), step]) is not None
         steps = task.setdefault("steps", [])
-        steps.append(normalize_step({"id": uuid.uuid4().hex, "text": text, "done": False}))
+        steps.append(step)
         self.app.save()
         self.app.store.notify("tasks")
         return True
@@ -574,6 +822,12 @@ class TaskService:
             return
         task = self.find_task(task_id)
         if task is None:
+            return
+        if task.get("series_id"):
+            self.update_task(task_id, steps=[
+                {**step, "done": checked} if step.get("id") == step_id else step
+                for step in task.get("steps") or []
+            ])
             return
         for step in task.get("steps", []):
             if step.get("id") == step_id:
@@ -589,6 +843,9 @@ class TaskService:
             return
         task = self.find_task(task_id)
         if task is None:
+            return
+        if task.get("series_id"):
+            self.update_task(task_id, steps=[step for step in task.get("steps") or [] if step.get("id") != step_id])
             return
         steps = task.get("steps", [])
         steps[:] = [step for step in steps if step.get("id") != step_id]
@@ -609,10 +866,15 @@ class TaskService:
         잠금이면 건너뛴다 — 다음 스캔에서 같은 항목이 다시 반환되어, 락이 풀리기 전까지
         중복 발화를 방지하는 쓰기가 손실되지 않는다.
         """
-        due = _due_task_reminders(self.app.store.tasks(), now or datetime.now())
+        tasks = self.tasks()
+        rows = [first_occurrence(task) or task if task.get("recurrence") else task
+                for task in tasks if task.get("remind_at")]
+        due = _due_task_reminders(rows, now or datetime.now())
         if due and not self.locked():
-            for task in due:
-                task["remind_fired"] = task.get("remind_at")
+            fired = {task.get("series_id") or task.get("id"): task.get("remind_at") for task in due}
+            for task in tasks:
+                if task.get("id") in fired:
+                    task["remind_fired"] = fired[task["id"]]
             self.app.save()
             self.app.store.notify("tasks")
         return due

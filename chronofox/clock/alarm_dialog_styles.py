@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from chronofox.ui.app_corners import corner
+
 
 class AlarmDialogStyleMixin:
     """QSS style fragments for the alarm editor dialog."""
@@ -11,7 +13,7 @@ class AlarmDialogStyleMixin:
         c = self.colors
         return (
             f"QPushButton {{ background: transparent; color: {c['muted']}; border: none; "
-            "border-radius: 16px; font-size: 24px; }}"
+            f"border-radius: {corner(16)}px; font-size: 24px; }}}}"
             f"QPushButton:hover {{ background: {c['panel2']}; color: {c['text']}; }}"
         )
 
@@ -20,7 +22,7 @@ class AlarmDialogStyleMixin:
         c = self.colors
         return (
             f"QTimeEdit {{ background: {c['panel2']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 16px; font-size: 29px; font-weight: 800; padding: 8px 14px; }}"
+            f"border-radius: {corner(16)}px; font-size: 29px; font-weight: 800; padding: 8px 14px; }}}}"
             f"QTimeEdit:hover, QTimeEdit:focus {{ border-color: {c['accent']}; }}"
             "QTimeEdit::up-button, QTimeEdit::down-button { width: 0; height: 0; border: none; }"
         )
@@ -30,7 +32,7 @@ class AlarmDialogStyleMixin:
         c = self.colors
         return (
             f"QLineEdit {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 12px; padding: 0 13px; font-size: 14px; }}"
+            f"border-radius: {corner(12)}px; padding: 0 13px; font-size: 14px; }}}}"
             f"QLineEdit:hover, QLineEdit:focus {{ border-color: {c['accent']}; }}"
         )
 
@@ -39,7 +41,7 @@ class AlarmDialogStyleMixin:
         c = self.colors
         return (
             f"QComboBox {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 11px; padding: 0 12px; font-size: 13px; }}"
+            f"border-radius: {corner(11)}px; padding: 0 12px; font-size: 13px; }}}}"
             f"QComboBox:hover, QComboBox:focus {{ border-color: {c['accent']}; }}"
             "QComboBox::drop-down { border: none; width: 26px; }"
             "QComboBox::down-arrow { image: none; width: 0; height: 0; }"
@@ -51,7 +53,7 @@ class AlarmDialogStyleMixin:
         c = self.colors
         return (
             f"QDateEdit {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 11px; padding: 0 12px; font-size: 13px; }}"
+            f"border-radius: {corner(11)}px; padding: 0 12px; font-size: 13px; }}}}"
             f"QDateEdit:hover, QDateEdit:focus {{ border-color: {c['accent']}; }}"
             "QDateEdit::drop-down { border: none; width: 0; }"
         )
@@ -72,7 +74,7 @@ class AlarmDialogStyleMixin:
         c = self.colors
         return (
             f"QSpinBox {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 11px; padding: 0 12px; font-size: 13px; }}"
+            f"border-radius: {corner(11)}px; padding: 0 12px; font-size: 13px; }}}}"
             f"QSpinBox:hover, QSpinBox:focus {{ border-color: {c['accent']}; }}"
             "QSpinBox::up-button, QSpinBox::down-button { width: 0; height: 0; border: none; }"
         )
@@ -81,7 +83,7 @@ class AlarmDialogStyleMixin:
         """강조(주요 동작) 버튼 QSS 스타일 문자열을 만듭니다."""
         c = self.colors
         return (
-            f"QPushButton {{ background: {c['accent']}; color: white; border: none; border-radius: 12px; "
+            f"QPushButton {{ background: {c['accent']}; color: white; border: none; border-radius: {corner(12)}px; "
             "padding: 0 24px; font-size: 15px; font-weight: 800; }}"
             f"QPushButton:hover {{ background: {c['accent']}; }}"
         )
@@ -91,6 +93,6 @@ class AlarmDialogStyleMixin:
         c = self.colors
         return (
             f"QPushButton {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 12px; padding: 0 24px; font-size: 15px; font-weight: 600; }}"
+            f"border-radius: {corner(12)}px; padding: 0 24px; font-size: 15px; font-weight: 600; }}}}"
             f"QPushButton:hover {{ border-color: {c['accent']}; color: {c['accent']}; }}"
         )

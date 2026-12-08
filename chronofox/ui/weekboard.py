@@ -17,9 +17,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from chronofox.core.task_logic import is_active, is_upcoming, recurrence_available_on
+from chronofox.core.task_logic import is_upcoming, recurrence_available_on
 from chronofox.core.todo_logic import classify_and_sort
+from chronofox.ui.app_corners import corner
 from chronofox.ui.app_ui import app_font
+from chronofox.windows.pending_items_window import bind_pending_drop
 
 
 class _DayButton(QPushButton):
@@ -80,15 +82,15 @@ class WeekboardWidget(QWidget):
 
     def _task_groups(self, selected, today):
         dated, undated = [], []
-        for task in self.app.store.tasks():
-            if not is_active(task):
-                continue
+        for task in self.app.task_service.occurrence_rows(
+            today, from_day=None if selected == today else selected, through=selected,
+        ):
             if task.get("recurrence"):
                 start = recurrence_available_on(task)
-                belongs = (
-                    start == selected if is_upcoming(task, today)
-                    else selected == today
-                )
+                if task.get("series_id"):
+                    belongs = start is not None and (start == selected or selected == today and start < today)
+                else:
+                    belongs = start == selected if is_upcoming(task, today) else selected == today
                 if belongs:
                     dated.append(("", task))
             elif task.get("due") == selected.isoformat() or task.get("my_day_date") == selected.isoformat():
@@ -157,7 +159,7 @@ class WeekboardWidget(QWidget):
         heading.addLayout(titlebox, 1)
         today_button = QPushButton(self._tr("weekboard.today", "오늘로"))
         today_button.setFont(app_font(9))
-        today_button.setStyleSheet(f"background: {lime}; color: {lime_text}; border: none; border-radius: 6px; padding: 9px 16px;")
+        today_button.setStyleSheet(f"background: {lime}; color: {lime_text}; border: none; border-radius: {corner(6)}px; padding: 9px 16px;")
         today_button.clicked.connect(lambda: self._select(today))
         heading.addWidget(today_button, 0, Qt.AlignBottom)
         outer.addLayout(heading)
@@ -171,10 +173,13 @@ class WeekboardWidget(QWidget):
         columns.setSpacing(0)
         event_ids = set()
         schedule_count = 0
+        plans_by_day, _ = self.app.plan_service.calendar_plan_data(self.days, include_bars=False)
         weekdays = [("mon", "월"), ("tue", "화"), ("wed", "수"), ("thu", "목"), ("fri", "금"), ("sat", "토"), ("sun", "일")]
         for day in self.days:
             column = QFrame()
             column.setObjectName("wbColumn")
+            # 날짜 숫자뿐 아니라 일정 본문·빈칸에 놓아도 그날로 등록한다.
+            bind_pending_drop(column, self.app, lambda day=day: day)
             column.setStyleSheet(f"QFrame#wbColumn {{background: {card if day == selected else bg}; border-top: 1px solid {line}; border-right: 1px solid {line}; border-bottom: 1px solid {line};}}")
             vertical = QVBoxLayout(column)
             vertical.setContentsMargins(7, 12, 7, 12)
@@ -187,6 +192,7 @@ class WeekboardWidget(QWidget):
             button = previous_buttons.get(day)
             if button is None:
                 button = _DayButton(str(day.day))
+                bind_pending_drop(button, self.app, lambda day=day: day)
                 button.clicked.connect(lambda checked=False, d=day: self._select(d))
                 button.activated.connect(lambda d=day: self.dayActivated.emit(d))
             else:
@@ -202,14 +208,14 @@ class WeekboardWidget(QWidget):
             button.setAccessibleName(f"{day.isoformat()} {name}")
             button.setCheckable(True)
             button.setChecked(day == selected)
-            button.setStyleSheet(f"QPushButton {{text-align: left; padding: 5px; border: none; background: transparent; color: {ink};}} QPushButton:checked {{background: {lime}; color: {lime_text}; border-radius: 6px;}} QPushButton:hover {{border: 1px solid {line};}}")
+            button.setStyleSheet(f"QPushButton {{text-align: left; padding: 5px; border: none; background: transparent; color: {ink};}} QPushButton:checked {{background: {lime}; color: {lime_text}; border-radius: {corner(6)}px;}} QPushButton:hover {{border: 1px solid {line};}}")
             vertical.addWidget(button)
             button.show()
             events = QWidget()
             event_layout = QVBoxLayout(events)
             event_layout.setContentsMargins(0, 0, 0, 0)
             event_layout.setSpacing(16)
-            plans = sorted(self.app.plan_service.plans_for_day(day), key=lambda plan: str(plan.get("start", "")))
+            plans = sorted(plans_by_day[day], key=lambda plan: str(plan.get("start", "")))
             schedule = self.app.plan_service.get_schedule(day)
             for plan in plans:
                 event_ids.add(str(plan.get("id") or (plan.get("title"), plan.get("start"), plan.get("end"))))
@@ -241,7 +247,7 @@ class WeekboardWidget(QWidget):
         pane = QFrame()
         pane.setObjectName("wbTaskPane")
         pane.setFixedWidth(250)
-        pane.setStyleSheet(f"QFrame#wbTaskPane {{background: {side}; border-top: 3px solid {lime}; border-radius: 4px;}}")
+        pane.setStyleSheet(f"QFrame#wbTaskPane {{background: {side}; border-top: 3px solid {lime}; border-radius: {corner(4)}px;}}")
         pv = QVBoxLayout(pane)
         pv.setContentsMargins(18, 18, 18, 16)
         pv.setSpacing(12)
@@ -265,7 +271,7 @@ class WeekboardWidget(QWidget):
                 check.setEnabled(not self.app.task_service.locked())
                 check.setProperty("task_id", task.get("id"))
                 check.setAccessibleName(str(task.get("text", "")))
-                check.setStyleSheet(f"QCheckBox::indicator {{width: 15px; height: 15px; border: 1px solid {side_muted}; border-radius: 3px; background: {side};}} QCheckBox::indicator:checked {{background: {lime}; border-color: {lime};}}")
+                check.setStyleSheet(f"QCheckBox::indicator {{width: 15px; height: 15px; border: 1px solid {side_muted}; border-radius: {corner(3)}px; background: {side};}} QCheckBox::indicator:checked {{background: {lime}; border-color: {lime};}}")
                 task_id = task.get("id")
                 check.clicked.connect(lambda checked=False, tid=task_id: self._toggle_task(tid))
                 rv.addWidget(check, 0, Qt.AlignTop)
@@ -283,7 +289,7 @@ class WeekboardWidget(QWidget):
         pv.addWidget(self._label(self._tr("weekboard.remaining", "{n}개 남음").format(n=len(dated) + len(undated)), 8, side_muted))
         open_button = QPushButton(self._tr("weekboard.open_tasks", "전체 할 일 열기 ↗"))
         open_button.setFont(app_font(9))
-        open_button.setStyleSheet(f"color: {side_text}; background: transparent; border: 1px solid {side_muted}; border-radius: 5px; padding: 9px;")
+        open_button.setStyleSheet(f"color: {side_text}; background: transparent; border: 1px solid {side_muted}; border-radius: {corner(5)}px; padding: 9px;")
         open_button.clicked.connect(lambda: self.app.open_repeat())
         pv.addWidget(open_button)
         main.addWidget(pane)

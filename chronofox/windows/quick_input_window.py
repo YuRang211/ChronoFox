@@ -26,6 +26,7 @@ from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QLineEdit, QPus
 
 from chronofox.core.app_constants import APP_NAME, SEARCH_DEBOUNCE_MS
 from chronofox.core.quick_input_parser import Draft, Kind, parse
+from chronofox.ui.app_corners import corner
 from chronofox.ui.app_i18n import TrMixin
 from chronofox.ui.app_theme import IMPORTANT_STAR_COLOR, PLAN_COLOR_CHOICES
 from chronofox.ui.app_ui import app_font, clamp_window_position
@@ -167,7 +168,7 @@ class QuickInputWindow(TrMixin, RoundedWindow):
         self.kind_badge = QLabel("")
         self.kind_badge.setFont(app_font(10, QFont.Bold))
         self.kind_badge.setStyleSheet(
-            f"background: {c['accent']}; color: #ffffff; border-radius: 8px; padding: 3px 10px;"
+            f"background: {c['accent']}; color: #ffffff; border-radius: {corner(8)}px; padding: 3px 10px;"
         )
         self.summary_label = QLabel("")
         self.summary_label.setFont(app_font(11))
@@ -212,7 +213,7 @@ class QuickInputWindow(TrMixin, RoundedWindow):
         c = self.colors
         return (
             f"QLineEdit {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 10px; padding: 10px 12px; }}"
+            f"border-radius: {corner(10)}px; padding: 10px 12px; }}}}"
             f"QLineEdit:focus {{ border-color: {c['accent']}; }}"
         )
 
@@ -220,7 +221,7 @@ class QuickInputWindow(TrMixin, RoundedWindow):
         c = self.colors
         return (
             f"QPushButton {{ background: {c['panel2']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 8px; padding: 4px 10px; font-weight: 600; }}"
+            f"border-radius: {corner(8)}px; padding: 4px 10px; font-weight: 600; }}}}"
             f"QPushButton:hover {{ background: {c['accent']}; color: #ffffff; }}"
         )
 
@@ -368,7 +369,13 @@ class QuickInputWindow(TrMixin, RoundedWindow):
         elif draft.kind == Kind.NOTE:
             self._save_note(draft, title)
         elif draft.kind in (Kind.TASK, Kind.RECURRING):
-            self._save_task(draft, title)
+            try:
+                if not self._save_task(draft, title):
+                    self.summary_label.setText(self.tr("editor.save_failed.read_only", "저장 보호 모드에서는 편집 내용을 저장할 수 없습니다."))
+                    return
+            except OSError:
+                self.summary_label.setText(self.tr("todo.detail.save_failed", "할 일 변경을 저장할 수 없습니다."))
+                return
         elif draft.kind == Kind.ALARM:
             self._save_alarm(draft, title)
         elif draft.kind == Kind.TIMER:
@@ -403,7 +410,7 @@ class QuickInputWindow(TrMixin, RoundedWindow):
         merged = f"{existing}\n{title}" if existing.strip() else title
         self.app.set_schedule(day, merged)
 
-    def _save_task(self, draft: Draft, title: str) -> None:
+    def _save_task(self, draft: Draft, title: str) -> bool:
         """TASK/RECURRING → TaskService.add_task(T4, §4 규칙 7).
 
         Kind.TASK(무신호)는 `draft.period`가 파서 기본값 "daily"로 채워져 있어도 그대로
@@ -411,7 +418,11 @@ class QuickInputWindow(TrMixin, RoundedWindow):
         recurrence 없이 1회성으로 저장한다. Kind.RECURRING(반복 신호 감지)만 실제
         `draft.period`로 recurrence를 만든다."""
         recurrence = {"period": draft.period or "daily"} if draft.kind == Kind.RECURRING else None
-        self.app.task_service.add_task(title, recurrence=recurrence)
+        if recurrence is not None:
+            recurrence["start_date"] = (draft.recurrence_start or date.today()).isoformat()
+            if draft.anchor_day is not None:
+                recurrence["anchor_day"] = draft.anchor_day
+        return self.app.task_service.add_task(title, recurrence=recurrence) is not None
 
     def _save_alarm(self, draft: Draft, title: str) -> None:
         """ALARM → FoxCalendarApp.add_alarm(얇은 위임, 내부는 clock_domain 순수 함수). 창을 만들지 않는다."""

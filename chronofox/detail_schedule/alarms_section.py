@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 
 from chronofox.clock.alarms import ClockAlarmMixin
 from chronofox.clock.styles import ClockStyleMixin
+from chronofox.ui.app_corners import corner
 from chronofox.ui.app_ui import app_font
 
 
@@ -43,7 +44,7 @@ class AlarmsSectionMixin(ClockAlarmMixin, ClockStyleMixin):
         add_button.clicked.connect(self.show_alarm_editor)
         add_button.setStyleSheet(
             f"QPushButton {{ background: {c['pill']}; color: {c['pill_text']}; border: none; "
-            "border-radius: 9px; padding: 0 16px; font-weight: 700; }}"
+            f"border-radius: {corner(9)}px; padding: 0 16px; font-weight: 700; }}}}"
             f"QPushButton:hover {{ background: {c['accent']}; color: #ffffff; }}"
         )
 

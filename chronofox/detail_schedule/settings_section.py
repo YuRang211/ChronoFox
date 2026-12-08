@@ -60,6 +60,7 @@ from PySide6.QtWidgets import (
 
 from chronofox.core import app_constants
 from chronofox.core.app_constants import APP_NAME, APP_NAME_EN, APP_VERSION, DEFAULT_FONT_FAMILY
+from chronofox.ui.app_corners import corner
 from chronofox.ui.app_i18n import normalize_language
 from chronofox.ui.app_styles import normalized_calendar_style
 from chronofox.ui.app_ui import app_font
@@ -181,6 +182,7 @@ class SettingsSectionMixin(SettingsControlsMixin, SettingsActionsMixin):
         self.theme_buttons: list = []
         self.calendar_style_combo: QComboBox | None = None
         self.calendar_arrangement_combo: QComboBox | None = None
+        self.corner_style_combo: QComboBox | None = None
         self.combo_boxes: list[QComboBox] = []
         self.switches: list = []
         self.opacity_widgets: list[QWidget] = []
@@ -239,7 +241,7 @@ class SettingsSectionMixin(SettingsControlsMixin, SettingsActionsMixin):
         weight = 600 if active else 400
         return (
             f"QPushButton {{ background: {background}; color: {color}; "
-            "border: 1px solid transparent; border-radius: 8px; padding: 0 12px; "
+            f"border: 1px solid transparent; border-radius: {corner(8)}px; padding: 0 12px; "
             f"font-weight: {weight}; }}"
             f"QPushButton:hover {{ background: {c['hover']}; color: {c['text']}; }}"
             f"QPushButton:focus {{ border-color: {c['accent']}; }}"
@@ -270,7 +272,7 @@ class SettingsSectionMixin(SettingsControlsMixin, SettingsActionsMixin):
         if framed:
             group.setStyleSheet(
                 f"QFrame#settingsGroup {{ border: 1px solid {self.colors['border']}; "
-                "border-radius: 10px; }"
+                f"border-radius: {corner(10)}px; }}"
             )
         layout = QVBoxLayout(group)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -330,6 +332,7 @@ class SettingsSectionMixin(SettingsControlsMixin, SettingsActionsMixin):
         language.setFixedWidth(230)
         app_rows = [
             self.setting_card(self.tr("settings.theme.mode.title", "테마"), self.tr("settings.theme.mode.desc", "크로노폭스의 색상 모드를 선택합니다"), self.theme_selector()),
+            self.setting_card(self.tr("settings.theme.corner_style.title", "모서리 모양"), self.tr("settings.theme.corner_style.desc", "창·버튼·카드의 모서리를 둥글게 또는 각지게 표시합니다"), self.corner_style_selector()),
             self.setting_card(self.tr("settings.theme.font.title", "기본 폰트"), self.tr("settings.theme.font.desc", "앱에서 사용할 글꼴을 선택합니다"), self.font_combo()),
             self.setting_card(self.tr("settings.theme.language.title", "언어"), self.tr("settings.theme.language.desc", "앱에서 사용할 표시 언어를 선택합니다"), language),
         ]
@@ -390,7 +393,7 @@ class SettingsSectionMixin(SettingsControlsMixin, SettingsActionsMixin):
             option = QPushButton()
             option.setAccessibleName(f"{title}. {desc}")
             option.setStyleSheet(
-                f"QPushButton {{ background: {c['panel']}; border: none; border-radius: 5px; }}"
+                f"QPushButton {{ background: {c['panel']}; border: none; border-radius: {corner(5)}px; }}"
                 f"QPushButton:hover, QPushButton:focus {{ background: {c['panel2']}; }}"
             )
             content = QVBoxLayout(option)
@@ -598,7 +601,7 @@ class SettingsSectionMixin(SettingsControlsMixin, SettingsActionsMixin):
         c = self.colors
         return (
             f"QComboBox, QSpinBox, QLineEdit {{ background: {c['card']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 8px; padding: 6px 26px 6px 10px; }"
+            f"border-radius: {corner(8)}px; padding: 6px 26px 6px 10px; }}"
             f"QComboBox:hover, QSpinBox:hover, QLineEdit:hover {{ background: {c['panel']}; border-color: {c['accent']}; }}"
             f"QComboBox:focus, QSpinBox:focus, QLineEdit:focus {{ border-color: {c['accent']}; }}"
             "QComboBox::drop-down { border: none; width: 24px; subcontrol-origin: padding; subcontrol-position: top right; }"
@@ -611,8 +614,8 @@ class SettingsSectionMixin(SettingsControlsMixin, SettingsActionsMixin):
         c = self.colors
         return (
             "QSlider { background: transparent; border: none; }"
-            f"QSlider::groove:horizontal {{ height: 3px; background: {c['panel2']}; border-radius: 2px; }}"
-            f"QSlider::sub-page:horizontal {{ background: {c['accent']}; border-radius: 2px; }}"
+            f"QSlider::groove:horizontal {{ height: 3px; background: {c['panel2']}; border-radius: {corner(2)}px; }}"
+            f"QSlider::sub-page:horizontal {{ background: {c['accent']}; border-radius: {corner(2)}px; }}"
             f"QSlider::handle:horizontal {{ background: white; border: 2px solid {c['accent']}; width: 16px; height: 16px; margin: -8px 0; border-radius: 9px; }}"
         )
 
@@ -622,7 +625,7 @@ class SettingsSectionMixin(SettingsControlsMixin, SettingsActionsMixin):
         return (
             f"QPushButton {{ background: {c['card']}; color: {c['text']}; "
             f"border: 1px solid {c['border']}; "
-            "border-radius: 8px; padding: 6px 12px; font-weight: 600; }"
+            f"border-radius: {corner(8)}px; padding: 6px 12px; font-weight: 600; }}"
             f"QPushButton:hover {{ background: {c['hover']}; }}"
             f"QPushButton:focus {{ border-color: {c['accent']}; }}"
             f"QPushButton:disabled {{ background: {c['panel2']}; color: {c['muted']}; }}"
@@ -632,7 +635,7 @@ class SettingsSectionMixin(SettingsControlsMixin, SettingsActionsMixin):
         c = self.colors
         return (
             f"QPushButton {{ background: {c['pill']}; color: {c['pill_text']}; "
-            "border: 1px solid transparent; border-radius: 8px; "
+            f"border: 1px solid transparent; border-radius: {corner(8)}px; "
             "padding: 6px 12px; font-weight: 600; }"
             f"QPushButton:hover {{ background: {c['text_soft']}; }}"
             f"QPushButton:focus {{ border-color: {c['accent']}; }}"

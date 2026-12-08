@@ -13,6 +13,11 @@ Output:
     dist/ChronoFox/ChronoFox.exe (+ _internal/ support files)
 """
 
+import ctypes
+import subprocess
+import sys
+from pathlib import Path
+
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 APP_NAME = "ChronoFox"
@@ -41,10 +46,26 @@ def is_host_tool_binary(entry):
     source = str(entry[1]).replace("\\", "/").lower()
     return "/.cache/codex-runtimes/" in source
 
+native_binaries = []
+if sys.platform == "win32":
+    root = Path(SPECPATH).resolve()
+    manifest = root / "chronofox" / "native" / "core" / "Cargo.toml"
+    target = root / "out" / "native-core"
+    subprocess.run(
+        ["cargo", "build", "--release", "--locked", "--manifest-path", str(manifest),
+         "--target-dir", str(target)],
+        cwd=root,
+        check=True,
+    )
+    native_dll = target / "release" / "chronofox_core.dll"
+    # A Rust/Python target mismatch must fail the build instead of silently shipping the fallback.
+    ctypes.CDLL(str(native_dll))
+    native_binaries.append((str(native_dll), "chronofox/native"))
+
 a = Analysis(
     [ENTRY_SCRIPT],
     pathex=[],
-    binaries=[],
+    binaries=native_binaries,
     datas=[
         ("chronofox/assets", "chronofox/assets"),
         ("chronofox/locales", "chronofox/locales"),

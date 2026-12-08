@@ -41,6 +41,7 @@ __all__ = [
     "is_completed",
     "is_upcoming",
     "recurrence_available_on",
+    "task_date_group",
     "current_task_rows",
     "task_series_history",
     "is_planned",
@@ -202,6 +203,22 @@ def is_upcoming(task: dict, today: date) -> bool:
     return is_active(task) and start is not None and start > today
 
 
+def task_date_group(task: dict, today: date) -> str:
+    """Classify a pending row using its task date and My Day assignment."""
+    if task.get("recurrence") is not None:
+        scheduled = recurrence_available_on(task)
+    else:
+        try:
+            scheduled = date.fromisoformat(str(task.get("due") or ""))
+        except ValueError:
+            scheduled = None
+    if scheduled is not None and scheduled < today:
+        return "overdue"
+    if scheduled == today or is_my_day(task, today):
+        return "today"
+    return "upcoming" if scheduled is not None else "undated"
+
+
 def _task_chains(tasks: Iterable[dict]) -> list[list[dict]]:
     items = list(tasks)
     ids: dict[str, list[int]] = {}
@@ -257,7 +274,7 @@ def _task_chains(tasks: Iterable[dict]) -> list[list[dict]]:
     return groups
 
 
-def current_task_rows(tasks: Iterable[dict], today: date) -> list[dict]:
+def current_task_rows(tasks: Iterable[dict], today: date, *, prefer_pending: bool = False) -> list[dict]:
     """Project each linked recurring chain to its current row without changing stored history."""
     rows = []
     for group in _task_chains(tasks):
@@ -267,7 +284,7 @@ def current_task_rows(tasks: Iterable[dict], today: date) -> list[dict]:
             rows.extend(group)
             continue
         current = pending[0]
-        if is_upcoming(current, today):
+        if not prefer_pending and is_upcoming(current, today):
             parent = next((task for task in group
                            if task.get("next_instance_id") == current.get("id") and is_completed(task)), None)
             if parent is not None:

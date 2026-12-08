@@ -101,6 +101,12 @@ def _validate_model(payload: dict, *, is_config: bool) -> None:
     ):
         raise _InvalidBackup("invalid_zip")
     if not is_config:
+        pending = payload.get("pending_items", {})
+        if not isinstance(pending, dict) or any(
+            not isinstance(items, list) or not all(isinstance(item, str) for item in items)
+            for items in pending.values()
+        ):
+            raise _InvalidBackup("invalid_zip")
         return
     for key in ("open_memos", "memo_titles", "calendar_geometries"):
         if key in payload and (
@@ -109,7 +115,7 @@ def _validate_model(payload: dict, *, is_config: bool) -> None:
             raise _InvalidBackup("invalid_zip")
     for key in (
         "notes_dir", "calendar_geometry", "settings_geometry", "theme_mode", "font_family", "language",
-        "calendar_style", "alert_sound_mode", "alert_sound_path", "alert_sound_url", "quick_hotkey", "holiday_country",
+        "calendar_style", "corner_style", "alert_sound_mode", "alert_sound_path", "alert_sound_url", "quick_hotkey", "holiday_country",
     ):
         if key in payload and not isinstance(payload[key], str):
             raise _InvalidBackup("invalid_zip")

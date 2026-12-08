@@ -3,16 +3,101 @@
 from __future__ import annotations
 
 import html as _html
+import threading
+from collections.abc import Callable
 
-from PySide6.QtCore import QRect
+from PySide6.QtCore import QEventLoop, QRect, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QFontDatabase
-from PySide6.QtWidgets import QApplication, QGraphicsDropShadowEffect, QWidget
+from PySide6.QtWidgets import QApplication, QGraphicsDropShadowEffect, QMessageBox, QProgressDialog, QWidget
 
-from chronofox.core.app_constants import APP_FONT_DIR, DEFAULT_FONT_FAMILY
+from chronofox.core.app_constants import APP_FONT_DIR, APP_NAME, DEFAULT_FONT_FAMILY
 
 ACTIVE_FONT_FAMILY = DEFAULT_FONT_FAMILY
 SYSTEM_FONT_FAMILIES: list[str] | None = None
 APP_FONT_FALLBACKS = ["Pretendard Variable", "Pretendard", "Malgun Gothic", "맑은 고딕", "Segoe UI"]
+_BACKGROUND_POLL_MS = 16
+
+
+class _BusyDialog(QProgressDialog):
+    """작업이 끝날 때까지 사용자가 닫을 수 없는 진행 표시입니다."""
+
+    def __init__(self, label: str) -> None:
+        # 부모 창의 QSS 글자색이 네이티브 대화상자에 상속되지 않게 부모를 두지 않는다.
+        super().__init__(label, "", 0, 0)
+        self._running = True
+        self.setCancelButton(None)
+        self.setWindowTitle(APP_NAME)
+        self.setWindowModality(Qt.ApplicationModal)
+        self.setWindowFlags((self.windowFlags() | Qt.WindowStaysOnTopHint) & ~Qt.WindowCloseButtonHint)
+        self.setAutoClose(False)
+        self.setAutoReset(False)
+        self.setMinimumDuration(0)
+
+    def reject(self) -> None:
+        if not self._running:
+            super().reject()
+
+    def closeEvent(self, event) -> None:
+        if self._running:
+            event.ignore()
+            return
+        super().closeEvent(event)
+
+    def finish(self) -> None:
+        self._running = False
+        self.reset()
+        self.close()
+        self.deleteLater()
+
+
+def run_in_background[T](parent: QWidget | None, label: str, task: Callable[[], T]) -> T:
+    """Qt를 쓰지 않는 작업을 작업 스레드에서 실행하고, 끝날 때까지 화면을 살려 둔 채 기다립니다.
+
+    작업의 예외는 호출자에게 다시 던집니다.
+    """
+    outcome: dict[str, object] = {}
+
+    def worker() -> None:
+        try:
+            outcome["value"] = task()
+        except BaseException as error:
+            outcome["error"] = error
+
+    thread = threading.Thread(target=worker, name="chronofox-background", daemon=True)
+    dialog = _BusyDialog(label)
+    dialog.show()
+    if parent is not None:
+        dialog.move(parent.frameGeometry().center() - dialog.rect().center())
+    loop = QEventLoop()
+    poll = QTimer()
+    poll.setInterval(_BACKGROUND_POLL_MS)
+    poll.timeout.connect(lambda: thread.is_alive() or loop.quit())
+    thread.start()
+    poll.start()
+    loop.exec()
+    poll.stop()
+    # 앱 종료로 대기 루프가 먼저 끝나도 쓰던 임시 파일을 끝까지 마무리한다.
+    thread.join()
+    dialog.finish()
+    if "error" in outcome:
+        raise outcome["error"]  # type: ignore[misc]
+    return outcome["value"]  # type: ignore[return-value]
+
+
+def confirm_discard_unsaved(tr, discard_key: str, discard_fallback: str) -> bool:
+    """저장하지 못한 편집을 버릴지 묻습니다. 명시적으로 버리기를 고른 경우에만 True입니다."""
+    # 편집 창의 QSS 글자색이 네이티브 대화상자에 상속되면 어두운 테마에서 읽을 수 없어 부모를 두지 않는다.
+    box = QMessageBox()
+    box.setWindowFlags(box.windowFlags() | Qt.WindowStaysOnTopHint)
+    box.setWindowTitle(APP_NAME)
+    box.setIcon(QMessageBox.Warning)
+    box.setText(tr("editor.save_failed.message", "이 내용을 저장하지 못했습니다.\n지금 닫으면 방금 편집한 내용이 사라집니다."))
+    keep = box.addButton(tr("editor.save_failed.keep", "계속 편집"), QMessageBox.RejectRole)
+    discard = box.addButton(tr(discard_key, discard_fallback), QMessageBox.DestructiveRole)
+    box.setDefaultButton(keep)
+    box.setEscapeButton(keep)
+    box.exec()
+    return box.clickedButton() == discard
 
 
 def load_app_font(app: QApplication, config: dict) -> None:

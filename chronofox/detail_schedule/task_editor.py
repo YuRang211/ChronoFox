@@ -10,16 +10,19 @@ from dataclasses import dataclass
 from datetime import date
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QDate
-from PySide6.QtGui import QFont
+from PySide6.QtCore import QDate, QDateTime, Qt, QTime
+from PySide6.QtGui import QCursor, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
     QDateEdit,
+    QDateTimeEdit,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QTextEdit,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -27,6 +30,7 @@ from PySide6.QtWidgets import (
 from chronofox.core.app_constants import APP_NAME
 from chronofox.core.task_logic import recurrence_available_on
 from chronofox.core.todo_logic import TASK_PERIOD_CHOICES
+from chronofox.ui.app_corners import corner
 from chronofox.ui.app_i18n import TrMixin
 from chronofox.ui.app_theme import DANGER_COLOR
 from chronofox.ui.app_ui import app_font, clear_layout
@@ -34,6 +38,16 @@ from chronofox.ui.app_widgets import ArrowComboBox, IconButton, RoundedWindow, S
 
 if TYPE_CHECKING:
     from .window import DetailScheduleWindow
+
+
+def confirm_recurrence_change(owner, count: int) -> bool:
+    return QMessageBox.question(
+        owner,
+        owner.tr("todo.recurrence.change.title", "반복 규칙 변경"),
+        owner.tr("todo.recurrence.change.message", "새 규칙에 맞지 않는 회차 {n}개를 개별 할 일로 보존합니다. 변경할까요?", n=count),
+        QMessageBox.Yes | QMessageBox.No,
+        QMessageBox.No,
+    ) == QMessageBox.Yes
 
 
 class TaskNotesEdit(QTextEdit):
@@ -47,8 +61,9 @@ class TaskNotesEdit(QTextEdit):
     def focusOutEvent(self, event) -> None:
         text = self.toPlainText()
         if text != self._committed:
-            self._committed = text
-            self._on_commit(text)
+            previous, self._committed = self._committed, text
+            if self._on_commit(text) is False:
+                self._committed = previous
         super().focusOutEvent(event)
 
 
@@ -63,9 +78,12 @@ class TaskFormDraft:
     my_day: bool
     due_enabled: bool
     due_date: QDate
+    reminder_enabled: bool
+    reminder_datetime: QDateTime
     notes: str
     repeat_enabled: bool
     start_date: QDate
+    start_enabled: bool = True
 
 
 class TaskEditorWindow(TrMixin, RoundedWindow):
@@ -76,11 +94,14 @@ class TaskEditorWindow(TrMixin, RoundedWindow):
         self.owner = owner
         self.app = owner.app
         self.edit_task = edit_task
+        selected = getattr(owner, "selected_task", None)
+        self._return_task_id = selected["id"] if selected and edit_task and selected.get("series_id") == edit_task["id"] else None
         self.setWindowTitle(self.window_title_text())
         self.setWindowIcon(self.app.icon)
         anchor = owner.geometry()
         self.setGeometry(anchor.x() + 36, anchor.y() + 72, 360, 350)
         self.build_ui()
+        self._initial_form = self.form_draft() if edit_task else None
 
     def window_title_text(self) -> str:
         key = "todo.editor.title.edit" if self.edit_task else "todo.editor.title.add"
@@ -147,16 +168,19 @@ class TaskEditorWindow(TrMixin, RoundedWindow):
         self.start_row = QWidget()
         start_layout = QHBoxLayout(self.start_row)
         start_layout.setContentsMargins(0, 0, 0, 0)
-        self.start_label = QLabel(self.tr("todo.editor.start_date", "시작일"))
+        self.start_label = QCheckBox(self.tr("todo.editor.start_date", "시작일"))
         self.start_date = QDateEdit()
         self.start_date.setCalendarPopup(True)
         self.start_date.setDisplayFormat("yyyy-MM-dd")
         self.start_date.setStyleSheet(self.date_style())
         start_value = recurrence_available_on(self.edit_task or {})
-        self._initial_start_date = (
+        initial_start_date = (
             QDate(start_value.year, start_value.month, start_value.day) if start_value else QDate.currentDate()
         )
-        self.start_date.setDate(self._initial_start_date)
+        self.start_date.setDate(initial_start_date)
+        self.start_label.setChecked(bool(start_value) or not initial_recurrence)
+        self.start_date.setEnabled(self.start_label.isChecked())
+        self.start_label.toggled.connect(self.start_date.setEnabled)
         start_layout.addWidget(self.start_label)
         start_layout.addWidget(self.start_date, 1)
 
@@ -180,6 +204,26 @@ class TaskEditorWindow(TrMixin, RoundedWindow):
         due_row.addWidget(self.due_check)
         due_row.addWidget(self.due_date, 1)
 
+        self.reminder_row = QWidget()
+        reminder_layout = QHBoxLayout(self.reminder_row)
+        reminder_layout.setContentsMargins(0, 0, 0, 0)
+        self.reminder_check = QCheckBox(self.tr("todo.editor.reminder", "알림"))
+        self.reminder_check.setStyleSheet(self.checkbox_style())
+        saved_reminder = QDateTime.fromString(str((self.edit_task or {}).get("remind_at") or ""), Qt.ISODate)
+        self.reminder_datetime = QDateTimeEdit()
+        self.reminder_datetime.setDisplayFormat("yyyy-MM-dd HH:mm")
+        self.reminder_datetime.setCalendarPopup(True)
+        self.reminder_datetime.setStyleSheet(self.date_style())
+        self.reminder_datetime.setAccessibleName(self.tr("todo.editor.reminder_datetime", "알림 날짜 및 시각"))
+        default_reminder = QDateTime(self.due_date.date(), QTime(9, 0))
+        self.reminder_datetime.setDateTime(saved_reminder if saved_reminder.isValid() else default_reminder)
+        self.reminder_check.setChecked(saved_reminder.isValid())
+        self.reminder_datetime.setEnabled(self.reminder_check.isChecked())
+        self.reminder_check.toggled.connect(self.reminder_datetime.setEnabled)
+        self.due_date.dateChanged.connect(self._suggest_reminder_date)
+        reminder_layout.addWidget(self.reminder_check)
+        reminder_layout.addWidget(self.reminder_datetime, 1)
+
         self.notes_input = QLineEdit()
         self.notes_input.setPlaceholderText(self.tr("todo.editor.memo.placeholder", "메모"))
         if self.edit_task:
@@ -190,10 +234,10 @@ class TaskEditorWindow(TrMixin, RoundedWindow):
         for checkbox in (self.important_check, self.my_day_check, self.due_check):
             checkbox.setStyleSheet(self.checkbox_style())
 
-        apply = QPushButton(self.tr("common.save", "저장") if self.edit_task else "+")
+        apply = QPushButton(self.tr("common.save", "저장") if self.edit_task else self.tr("common.add", "추가"))
         apply.setFixedHeight(34)
         apply.clicked.connect(self.add_task)
-        apply.setStyleSheet(self.button_style() if self.edit_task else self.plus_button_style())
+        apply.setStyleSheet(self.button_style())
 
         layout.addLayout(header)
         layout.addWidget(self.text_input)
@@ -204,6 +248,7 @@ class TaskEditorWindow(TrMixin, RoundedWindow):
         layout.addWidget(self.period_combo)
         layout.addWidget(self.start_row)
         layout.addWidget(self.due_row)
+        layout.addWidget(self.reminder_row)
         layout.addWidget(self.notes_input)
         if self.edit_task:
             buttons = QHBoxLayout()
@@ -225,6 +270,11 @@ class TaskEditorWindow(TrMixin, RoundedWindow):
         self.period_combo.setVisible(repeated)
         self.start_row.setVisible(repeated)
         self.due_row.setVisible(not repeated)
+        self.reminder_row.setVisible(not repeated)
+
+    def _suggest_reminder_date(self, date: QDate) -> None:
+        if not self.reminder_check.isChecked():
+            self.reminder_datetime.setDate(date)
 
     def display_list_name_for(self, list_id: str) -> str:
         task_list = self.app.task_service.find_task_list(list_id)
@@ -258,41 +308,83 @@ class TaskEditorWindow(TrMixin, RoundedWindow):
             existing = self._live_edit_task().get("recurrence")
             if existing and existing.get("period") == period:
                 recurrence = dict(existing)
-                if self.start_date.date() != self._initial_start_date:
-                    recurrence["start_date"] = self.start_date.date().toString("yyyy-MM-dd")
+                if (self.start_date.date() != self._initial_form.start_date
+                        or self.start_label.isChecked() != self._initial_form.start_enabled):
+                    recurrence["start_date"] = (
+                        self.start_date.date().toString("yyyy-MM-dd") if self.start_label.isChecked() else None
+                    )
                     recurrence["anchor_day"] = self.start_date.date().day()
                 return recurrence
         return {
             "period": period,
-            "start_date": self.start_date.date().toString("yyyy-MM-dd"),
+            "start_date": self.start_date.date().toString("yyyy-MM-dd") if self.start_label.isChecked() else None,
             "anchor_day": self.start_date.date().day(),
         }
 
     def add_task(self) -> None:
+        try:
+            self._save_form()
+        except OSError:
+            QToolTip.showText(QCursor.pos(), self.tr("todo.detail.save_failed", "할 일 변경을 저장할 수 없습니다."))
+
+    def _save_form(self) -> None:
         text = self.text_input.text().strip()
         if not text:
             return
-        due = self.due_date.date().toString("yyyy-MM-dd") if self.due_check.isChecked() else None
-        my_day_date = date.today().isoformat() if self.my_day_check.isChecked() else None
-        repeated = self.repeat_switch.checked
-        if repeated:
-            # Legacy deadlines stay intact; repeat controls do not edit a hidden deadline.
-            due = self._live_edit_task().get("due")
-        recurrence = self._resolve_recurrence(self.period_combo.currentData() if repeated else None)
+        draft = self.form_draft()
+        initial = self._initial_form
         fields = {
-            "text": text,
-            "notes": self.notes_input.text().strip(),
-            "due": due,
-            "important": self.important_check.isChecked(),
-            "my_day_date": my_day_date,
-            "list_id": self.resolve_list_id(self.list_input.text()),
-            "recurrence": recurrence,
+            key: value
+            for key, value, previous in (
+                ("text", text, initial.text.strip() if initial else None),
+                ("notes", draft.notes.strip(), initial.notes.strip() if initial else None),
+                ("important", draft.important, initial.important if initial else None),
+            )
+            if initial is None or value != previous
         }
+        if initial is None or draft.my_day != initial.my_day:
+            fields["my_day_date"] = date.today().isoformat() if draft.my_day else None
+        # Repeat controls leave the hidden legacy deadline untouched.
+        if not draft.repeat_enabled:
+            due = draft.due_date.toString("yyyy-MM-dd") if draft.due_enabled else None
+            previous_due = initial.due_date.toString("yyyy-MM-dd") if initial and initial.due_enabled else None
+            if initial is None or due != previous_due:
+                fields["due"] = due
+            if draft.reminder_enabled:
+                if initial is None or not initial.reminder_enabled or draft.reminder_datetime != initial.reminder_datetime:
+                    fields["remind_at"] = draft.reminder_datetime.toString(Qt.ISODate)
+            elif initial is not None and initial.reminder_enabled:
+                fields["remind_at"] = None
+        period = draft.period if draft.repeat_enabled else None
+        previous_period = initial.period if initial and initial.repeat_enabled else None
+        if period != previous_period or (period and initial and (
+            draft.start_date != initial.start_date or draft.start_enabled != initial.start_enabled
+        )):
+            fields["recurrence"] = self._resolve_recurrence(period)
+        if self.edit_task and "recurrence" in fields:
+            count = self.app.task_service.displaced_occurrence_count(str(self.edit_task.get("id", "")), fields["recurrence"])
+            if count and not confirm_recurrence_change(self, count):
+                return
+        if initial is None or draft.list_name.strip() != initial.list_name.strip():
+            fields["list_id"] = self.resolve_list_id(draft.list_name)
         if self.edit_task:
-            updated = self.app.task_service.update_task(str(self.edit_task.get("id", "")), **fields)
+            task_id = str(self.edit_task.get("id", ""))
+            updated = (
+                self.app.task_service.update_task(task_id, **fields)
+                if fields
+                else self.app.task_service.find_task(task_id)
+            )
             if updated is None:
                 return
-            self.owner.selected_task = updated
+            if self._return_task_id:
+                self.owner.selected_task = self.app.task_service.find_task(self._return_task_id)
+            elif not updated.get("completed_at") and updated.get("recurrence") and recurrence_available_on(updated):
+                self.owner.selected_task = self.app.task_service.find_task(
+                    f"occurrence:{recurrence_available_on(updated)}:{updated['id']}"
+                )
+            else:
+                self.owner.selected_task = updated
+            self.owner.refresh_side_panel()
         else:
             created = self.app.task_service.add_task(**fields)
             if created is None:
@@ -316,9 +408,12 @@ class TaskEditorWindow(TrMixin, RoundedWindow):
             my_day=self.my_day_check.isChecked(),
             due_enabled=self.due_check.isChecked(),
             due_date=self.due_date.date(),
+            reminder_enabled=self.reminder_check.isChecked(),
+            reminder_datetime=self.reminder_datetime.dateTime(),
             notes=self.notes_input.text(),
             repeat_enabled=self.repeat_switch.checked,
             start_date=self.start_date.date(),
+            start_enabled=self.start_label.isChecked(),
         )
 
     def restore_form_draft(self, draft: TaskFormDraft) -> None:
@@ -330,10 +425,13 @@ class TaskEditorWindow(TrMixin, RoundedWindow):
         self.due_check.setChecked(draft.due_enabled)
         self.due_date.setDate(draft.due_date)
         self.due_date.setEnabled(draft.due_enabled)
+        self.reminder_check.setChecked(draft.reminder_enabled)
+        self.reminder_datetime.setDateTime(draft.reminder_datetime)
         self.notes_input.setText(draft.notes)
         self.repeat_switch.checked = draft.repeat_enabled
         self.repeat_switch.update()
         self.start_date.setDate(draft.start_date)
+        self.start_label.setChecked(draft.start_enabled)
         self._update_repeat_controls()
 
     def apply_theme(self) -> None:
@@ -356,7 +454,7 @@ class TaskEditorWindow(TrMixin, RoundedWindow):
         c = self.colors
         return (
             f"QLineEdit {{ background: {c['panel2']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 8px; padding: 8px; }"
+            f"border-radius: {corner(8)}px; padding: 8px; }}"
         )
 
     def checkbox_style(self) -> str:
@@ -366,7 +464,7 @@ class TaskEditorWindow(TrMixin, RoundedWindow):
         c = self.colors
         return (
             f"QComboBox {{ background: {c['panel2']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 8px; padding: 7px 10px; }"
+            f"border-radius: {corner(8)}px; padding: 7px 10px; }}"
             "QComboBox::drop-down { border: none; width: 22px; }"
             f"QAbstractItemView {{ background: {c['panel']}; color: {c['text']}; selection-background-color: {c['accent']}; }}"
         )
@@ -374,16 +472,16 @@ class TaskEditorWindow(TrMixin, RoundedWindow):
     def date_style(self) -> str:
         c = self.colors
         return (
-            f"QDateEdit {{ background: {c['panel2']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 8px; padding: 7px 10px; }"
-            "QDateEdit::drop-down { border: none; width: 20px; }"
+            f"QDateTimeEdit {{ background: {c['panel2']}; color: {c['text']}; border: 1px solid {c['border']}; "
+            f"border-radius: {corner(8)}px; padding: 7px 10px; }}"
+            "QDateTimeEdit::drop-down { border: none; width: 20px; }"
         )
 
     def plus_button_style(self) -> str:
         c = self.colors
         return (
             f"QPushButton {{ background: {c['panel2']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 10px; font-size: 20px; font-weight: 700; padding-bottom: 2px; }"
+            f"border-radius: {corner(10)}px; font-size: 20px; font-weight: 700; padding-bottom: 2px; }}"
             f"QPushButton:hover {{ background: {c['border']}; }}"
         )
 
@@ -391,7 +489,7 @@ class TaskEditorWindow(TrMixin, RoundedWindow):
         c = self.colors
         return (
             f"QPushButton {{ background: {c['panel2']}; color: {c['text']}; border: none; "
-            "border-radius: 7px; padding: 7px 12px; font-weight: 600; }"
+            f"border-radius: {corner(7)}px; padding: 7px 12px; font-weight: 600; }}"
             f"QPushButton:hover {{ background: {c['border']}; }}"
         )
 
@@ -399,7 +497,7 @@ class TaskEditorWindow(TrMixin, RoundedWindow):
         c = self.colors
         return (
             f"QPushButton {{ background: {c['panel2']}; color: {DANGER_COLOR}; border: none; "
-            "border-radius: 7px; padding: 7px 12px; font-weight: 700; }"
+            f"border-radius: {corner(7)}px; padding: 7px 12px; font-weight: 700; }}"
             f"QPushButton:hover {{ background: {DANGER_COLOR}; color: white; }}"
         )
 

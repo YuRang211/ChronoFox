@@ -16,21 +16,52 @@ import calendar as calendar_module
 from datetime import date, datetime
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QByteArray, QRect, Qt
+from PySide6.QtCore import QByteArray, QPointF, QRect, Qt
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
     QSizePolicy,
+    QStyle,
+    QStyleOptionButton,
     QVBoxLayout,
     QWidget,
 )
 
+from chronofox.ui.app_corners import corner
+from chronofox.ui.app_theme import contrast_text_color
 from chronofox.ui.app_ui import app_font, clear_layout
+
+
+class MarkedCheckBox(QCheckBox):
+    """QSS가 채운 체크 영역 위에 상태를 나타내는 체크 표식을 그린다."""
+
+    def __init__(self, colors, text="", parent=None):
+        super().__init__(text, parent)
+        self.colors = colors
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.isChecked():
+            return
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        rect = self.style().subElementRect(QStyle.SE_CheckBoxIndicator, option, self)
+        accent = QColor(self.colors["accent"])
+        ink = contrast_text_color((accent.red(), accent.green(), accent.blue()))
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor(ink), 1.8, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.drawLine(QPointF(rect.x() + rect.width() * .23, rect.y() + rect.height() * .50),
+                         QPointF(rect.x() + rect.width() * .43, rect.y() + rect.height() * .70))
+        painter.drawLine(QPointF(rect.x() + rect.width() * .43, rect.y() + rect.height() * .70),
+                         QPointF(rect.x() + rect.width() * .77, rect.y() + rect.height() * .30))
+
 
 if TYPE_CHECKING:
     from .window import DetailScheduleWindow
@@ -67,6 +98,7 @@ ICON_PATHS: dict[str, str] = {
     "focus": '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/>',
     "analytics": '<path d="M5 20v-6M10 20v-11M15 20v-5M20 20v-13"/>',
     "archive": '<rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v12h14V8M10 12h4"/>',
+    "memo": '<path d="M6 3h8l4 4v14H6zM14 3v5h4M9 12h6m-6 4h6"/>',
     "trash": '<path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v5M14 11v5"/>',
     "help": '<circle cx="12" cy="12" r="9"/><path d="M9.2 9a2.8 2.8 0 015.6.3c0 1.9-2.8 2.5-2.8 2.5"/><path d="M12 17h.01"/>',
     "settings": '<circle cx="12" cy="12" r="3.2"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/>',
@@ -157,7 +189,7 @@ class EventBlock(QFrame):
         self.setObjectName("eventBlock")
         self.setStyleSheet(
             f"QFrame#eventBlock {{ background: {soft}; border: none; border-left: 2px solid {accent}; "
-            "border-radius: 5px; }"
+            f"border-radius: {corner(5)}px; }}"
         )
         title = str(plan.get("title", "") or window.tr("detail.untitled", "(제목 없음)"))
         time_range = f"{start_dt:%H:%M}–{end_dt:%H:%M}"
@@ -263,7 +295,13 @@ class TimeGrid(QWidget):
                 end_minutes = (END_HOUR - START_HOUR) * 60
             y = int(start_minutes / 60 * HOUR_HEIGHT)
             height = max(22, int((end_minutes - start_minutes) / 60 * HOUR_HEIGHT) - 2)
-            block.setGeometry(x, y, max(40, int(slot_width) - 3), height)
+            # 최소 폭 40px은 칸에 여유가 있을 때만 쓴다. 레인이 많아 좁으면 다음 요일 칸을
+            # 침범하지 않도록 이 요일 칸의 오른쪽 경계에서 자른다(좁은 블록은 칸 안에서 겹친다).
+            column_right = int(GUTTER + (col + 1) * col_width - 3)
+            width = min(max(40, int(slot_width) - 3), column_right - x)
+            if width < 8:
+                x, width = column_right - 8, 8
+            block.setGeometry(x, y, width, height)
             block.show()
 
     def resizeEvent(self, event) -> None:
@@ -284,7 +322,7 @@ class TimeGrid(QWidget):
             painter.setPen(QPen(QColor(c["grid"]), 1))
             painter.drawLine(GUTTER, y, right, y)
             if hour < END_HOUR:
-                painter.setPen(QColor(c["faint"]))
+                painter.setPen(QColor(c["muted2"]))
                 painter.drawText(6, y + 13, f"{hour:02}:00")
         for col in range(len(self.window.days) + 1):
             x = min(int(GUTTER + col * col_width), right)
@@ -307,7 +345,7 @@ class DayHeader(QWidget):
         painter.setRenderHint(QPainter.Antialiasing)
         usable = max(1, self.width() - GUTTER - SCROLLBAR_WIDTH)
         col_width = usable / max(1, len(days))
-        painter.setPen(QColor(c["faint"]))
+        painter.setPen(QColor(c["muted2"]))
         painter.setFont(app_font(7))
         painter.drawText(0, 28, GUTTER - 6, 14, Qt.AlignLeft | Qt.AlignVCenter, self.window.timezone_label())
         focused = self.window.focused_day
@@ -317,8 +355,8 @@ class DayHeader(QWidget):
             weekday_key, weekday_fallback = WEEKDAY_KEYS[day.weekday()]
             weekday_text = self.window.tr(weekday_key, weekday_fallback)
             weekend = day.weekday() >= 5
-            label_color = QColor(c["fainter"] if weekend else c["muted2"])
-            date_color = QColor(c["faint"] if weekend else c["text"])
+            label_color = QColor(c["muted2"])
+            date_color = QColor(c["muted2"] if weekend else c["text"])
             painter.setPen(label_color)
             painter.setFont(app_font(7, QFont.Bold))
             painter.drawText(int(x), 4, int(col_width), 14, Qt.AlignCenter, weekday_text.upper())
@@ -455,7 +493,7 @@ class SearchResultWidget(QWidget):
         badge_color.setAlpha(42)
         painter.setPen(Qt.NoPen)
         painter.setBrush(badge_color)
-        painter.drawRoundedRect(badge_rect, 8, 8)
+        painter.drawRoundedRect(badge_rect, corner(8), corner(8))
         painter.setPen(QColor(c["text"]))
         painter.drawText(badge_rect, Qt.AlignCenter, self.kind)
         x += badge_width + 12

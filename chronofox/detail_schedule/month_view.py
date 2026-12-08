@@ -16,6 +16,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
+from chronofox.ui.app_corners import corner
 from chronofox.ui.app_ui import app_font
 
 from .widgets import WEEKDAY_KEYS_SUNDAY_FIRST, _hex_to_rgb
@@ -68,7 +69,7 @@ class MonthViewMixin:
         border = c["accent"] if is_selected else c["grid"]
         bg = c["today_bg"] if is_today else (c["bg"] if is_other else c["panel"])
         cell.setStyleSheet(
-            f"QFrame#monthCell {{ background: {bg}; border: 1px solid {border}; border-radius: 7px; }}"
+            f"QFrame#monthCell {{ background: {bg}; border: 1px solid {border}; border-radius: {corner(7)}px; }}"
         )
         layout = QVBoxLayout(cell)
         layout.setContentsMargins(8, 6, 8, 6)
@@ -107,6 +108,6 @@ class MonthViewMixin:
         chip.setFixedHeight(16)
         chip.setStyleSheet(
             f"QLabel {{ background: rgba({red},{green},{blue},0.20); color: {c['text_soft']}; "
-            f"border-left: 2px solid rgb({red},{green},{blue}); border-radius: 3px; padding: 0 5px; }}"
+            f"border-left: 2px solid rgb({red},{green},{blue}); border-radius: {corner(3)}px; padding: 0 5px; }}"
         )
         return chip

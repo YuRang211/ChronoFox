@@ -12,7 +12,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 
-from PySide6.QtCore import QProcess, Qt
+from PySide6.QtCore import QProcess, Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -47,10 +47,11 @@ from chronofox.core.holiday_country import (
     detect_country_windows,
     supported_country_rows,
 )
+from chronofox.ui.app_corners import corner, normalized_corner_style
 from chronofox.ui.app_i18n import SUPPORTED_LANGUAGES, normalize_language
 from chronofox.ui.app_styles import normalized_calendar_style
 from chronofox.ui.app_theme import resolve_theme, resolved_theme_mode
-from chronofox.ui.app_ui import app_font, system_font_families
+from chronofox.ui.app_ui import app_font, run_in_background, system_font_families
 from chronofox.ui.app_widgets import ArrowComboBox, Switch, ThemeButton
 from chronofox.ui.calendar_preview import CalendarStyleComboBox
 
@@ -113,7 +114,8 @@ class SettingsActionsMixin:
         if not path:
             return
         try:
-            backup_path = self.app.create_backup(Path(path))
+            label = self.tr("settings.dialog.backup.progress", "백업을 만드는 중입니다…")
+            backup_path = self.app.create_backup(Path(path), run=partial(run_in_background, self, label))
         except Exception as exc:
             logging.getLogger(__name__).exception("backup archive creation failed")
             QMessageBox.warning(self, APP_NAME, self.tr("settings.dialog.backup.error", "백업을 만들지 못했습니다.\n\n{error}", error=str(exc)))
@@ -180,7 +182,7 @@ class SettingsActionsMixin:
             f"QMessageBox {{ background: {colors['panel']}; color: {colors['text']}; }}"
             f"QMessageBox QLabel {{ background: transparent; color: {colors['text']}; border: none; }}"
             f"QMessageBox QPushButton {{ background: {colors['panel2']}; color: {colors['text']}; "
-            f"border: 1px solid {colors['border']}; border-radius: 4px; padding: 6px 12px; min-width: 64px; }}"
+            f"border: 1px solid {colors['border']}; border-radius: {corner(4)}px; padding: 6px 12px; min-width: 64px; }}"
             f"QMessageBox QPushButton:hover {{ background: {colors['button_hover']}; }}"
         )
         box.setTextFormat(Qt.PlainText)
@@ -458,7 +460,7 @@ class SettingsControlsMixin:
         label.setAlignment(Qt.AlignCenter)
         label.setStyleSheet(
             f"QLabel {{ background: {self.colors['panel2']}; color: {self.colors['muted']}; "
-            "border-radius: 8px; padding: 7px 12px; font-weight: 600; }}"
+            f"border-radius: {corner(8)}px; padding: 7px 12px; font-weight: 600; }}}}"
         )
         self.info_labels.append(label)
         return label
@@ -552,6 +554,26 @@ class SettingsControlsMixin:
         if combo is None:
             return
         self.app.set_calendar_arrangement(str(combo.currentData()))
+
+    def corner_style_selector(self) -> QWidget:
+        """앱 전체 모서리를 둥글게/각지게 고르는 드롭다운."""
+        combo = ArrowComboBox(self.colors)
+        combo.addItem(self.tr("settings.theme.corner_style.rounded", "둥글게"), "rounded")
+        combo.addItem(self.tr("settings.theme.corner_style.square", "각지게"), "square")
+        combo.setCurrentIndex(max(0, combo.findData(normalized_corner_style(self.app.store))))
+        combo.currentIndexChanged.connect(self.on_corner_style_combo_changed)
+        combo.setStyleSheet(self.settings_input_style())
+        combo.setFixedWidth(230)
+        self.corner_style_combo = combo
+        self.combo_boxes.append(combo)
+        return combo
+
+    def on_corner_style_combo_changed(self, _index: int) -> None:
+        combo = getattr(self, "corner_style_combo", None)
+        if combo is None:
+            return
+        # 적용 경로가 이 콤보를 가진 설정 화면까지 다시 만들므로 시그널 처리가 끝난 뒤 실행한다.
+        QTimer.singleShot(0, partial(self.app.set_corner_style, str(combo.currentData())))
 
     def calendar_first_weekday_selector(self) -> QWidget:
         combo = ArrowComboBox(self.colors)

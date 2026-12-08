@@ -38,6 +38,7 @@ from chronofox.core.task_logic import (
 from chronofox.core.todo_logic import period_key
 
 CURRENT_SCHEMA_VERSION = 3
+TASK_OCCURRENCE_SCHEMA_VERSION = 4
 MAX_QUARANTINE_FILES = 5
 DEFAULT_TASK_LIST_ID = "default"
 
@@ -191,8 +192,12 @@ def _quarantine_corrupt_file(path: Path) -> Path:
     return quarantine_path
 
 
+def _valid_schema_version(version: object) -> bool:
+    return isinstance(version, int) and not isinstance(version, bool) and version >= 1
+
+
 def load_json_object(path: Path) -> dict:
-    """JSON 파일을 읽어 dict가 아니면(깨짐/비-object 루트 포함) 격리 후 빈 dict로 복구합니다."""
+    """깨진 JSON이나 잘못된 스키마 버전은 격리 후 빈 dict로 복구합니다."""
     if not path.exists():
         return {}
     try:
@@ -200,7 +205,7 @@ def load_json_object(path: Path) -> dict:
     except Exception:
         logging.getLogger(__name__).exception("failed to read/parse JSON object")
         parsed = None
-    if isinstance(parsed, dict):
+    if isinstance(parsed, dict) and _valid_schema_version(parsed.get("schema_version", 1)):
         return parsed
     quarantine = _quarantine_corrupt_file(path)
     _recovery_notices.append(RecoveryNotice("corrupt_reset", str(path), str(quarantine)))
@@ -449,7 +454,8 @@ MIGRATIONS_DATA: dict[int, Callable[[dict], dict]] = {1: _stamp_v2, 2: _stamp_v3
 def _apply_migrations(payload: dict, table: dict[int, Callable[[dict], dict]], path: Path) -> tuple[dict, bool]:
     """반환: (payload, save_allowed). 파일이 미래 스키마 버전이면 손대지 않고 저장을 금지합니다."""
     version = payload.get("schema_version", 1 if payload else CURRENT_SCHEMA_VERSION)
-    if version > CURRENT_SCHEMA_VERSION:
+    supported = TASK_OCCURRENCE_SCHEMA_VERSION if path == DATA_PATH else CURRENT_SCHEMA_VERSION
+    if version > supported:
         _save_blocked.add(path)  # D5b: 이 세션에서는 런타임 저장(save_config/save_data)도 차단
         _recovery_notices.append(RecoveryNotice("newer_schema", str(path), ""))
         return payload, False
@@ -489,6 +495,7 @@ def load_config() -> dict:
         "holiday_enabled": True,
         "calendar_opacity": 56,
         "calendar_style": "desktop",
+        "corner_style": "rounded",
         "alert_sound_mode": "default",
         "alert_sound_path": "",
         "alert_sound_url": "",
@@ -535,7 +542,7 @@ def _needs_task_migration_guard(path: Path) -> bool:
     if not isinstance(parsed, dict) or not parsed:
         return False
     version = parsed.get("schema_version", 1)
-    return version < CURRENT_SCHEMA_VERSION
+    return _valid_schema_version(version) and version < CURRENT_SCHEMA_VERSION
 
 
 def _create_pre_migration_backup(config: dict) -> bool:
@@ -641,8 +648,31 @@ def write_json_atomic(path: Path, data: dict) -> None:
     write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False))
 
 
-def create_backup_archive(config: dict, destination: Path) -> Path:
-    """현재 설정, 일정 데이터, 메모 폴더를 zip 백업으로 묶습니다."""
+def backup_snapshot() -> dict[str, tuple[zipfile.ZipInfo, bytes]]:
+    """설정·데이터 파일의 현재 바이트를 잡아 둡니다.
+
+    작업 스레드가 압축하는 동안 알람 등이 원자 저장을 해도, 열려 있는 파일과 교체가 충돌하거나
+    백업 안의 두 파일 시점이 어긋나지 않게 합니다.
+    """
+    snapshot: dict[str, tuple[zipfile.ZipInfo, bytes]] = {}
+    for name, path in (("config.json", CONFIG_PATH), ("data.json", DATA_PATH)):
+        if path.exists():
+            info = zipfile.ZipInfo.from_file(path, name)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            snapshot[name] = (info, path.read_bytes())
+    return snapshot
+
+
+def create_backup_archive(
+    config: dict,
+    destination: Path,
+    *,
+    snapshot: dict[str, tuple[zipfile.ZipInfo, bytes]] | None = None,
+) -> Path:
+    """현재 설정, 일정 데이터, 메모 폴더를 zip 백업으로 묶습니다.
+
+    ``snapshot``을 주면 설정·데이터는 디스크 대신 그 시점의 바이트를 씁니다.
+    """
     destination = Path(destination)
     if destination.suffix.lower() != ".zip":
         destination = destination.with_suffix(".zip")
@@ -661,10 +691,14 @@ def create_backup_archive(config: dict, destination: Path) -> Path:
 
     with zipfile.ZipFile(temp_destination, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("backup_manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
-        if CONFIG_PATH.exists():
-            archive.write(CONFIG_PATH, "config.json")
-        if DATA_PATH.exists():
-            archive.write(DATA_PATH, "data.json")
+        if snapshot is not None:
+            for info, content in snapshot.values():
+                archive.writestr(info, content)
+        else:
+            if CONFIG_PATH.exists():
+                archive.write(CONFIG_PATH, "config.json")
+            if DATA_PATH.exists():
+                archive.write(DATA_PATH, "data.json")
         if notes_dir.exists():
             for path in notes_dir.rglob("*"):
                 if path.is_file():

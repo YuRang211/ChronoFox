@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+from collections import Counter
 from datetime import date, datetime
 from functools import partial
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QDate, QDateTime, Qt, QTime, QTimer
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QColor, QCursor, QFont, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QDateEdit,
     QFrame,
@@ -20,15 +22,46 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QTextEdit,
     QTimeEdit,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
+from chronofox.core import app_config
 from chronofox.core.app_constants import APP_NAME, DEFAULT_SCHEDULE_GEOMETRY, SAVE_DEBOUNCE_MS
+from chronofox.ui import app_ui
+from chronofox.ui.app_corners import corner
 from chronofox.ui.app_i18n import TrMixin
 from chronofox.ui.app_theme import PLAN_COLOR_CHOICES
 from chronofox.ui.app_ui import add_soft_shadow, app_font, clear_layout, parse_geometry
 from chronofox.ui.app_widgets import ArrowComboBox, IconButton, RoundedWindow, Switch
+
+
+def merge_external_lines(base: str, stored: str, edited: str) -> str:
+    """편집을 시작한 뒤 다른 경로(달력 빠른 입력 등)가 추가한 줄을 편집본 뒤에 붙인다.
+
+    base는 편집기가 마지막으로 불러온 원문이다. 양쪽에서 원문보다 늘어난 줄의 횟수만
+    상쇄하고 남은 외부 추가분을 원래 순서로 붙인다. 다른 경로의 삭제는 반영하지 않는다.
+    """
+    base_counts = Counter(base.splitlines())
+    remaining = base_counts.copy()
+    added = []
+    for line in stored.splitlines():
+        if remaining[line]:
+            remaining[line] -= 1
+        else:
+            added.append(line)
+    edited_additions = Counter(edited.splitlines()) - base_counts
+    extra = []
+    for line in added:
+        if edited_additions[line]:
+            edited_additions[line] -= 1
+        else:
+            extra.append(line)
+    if not extra:
+        return edited
+    return "\n".join([edited, *extra]) if edited else "\n".join(extra)
+
 
 if TYPE_CHECKING:
     from chronofox.windows.desktop_note_calendar import FoxCalendarApp
@@ -44,7 +77,7 @@ class ScheduleWindow(TrMixin, RoundedWindow):
         self.save_timer = QTimer(self)
         self.save_timer.setSingleShot(True)
         self.save_timer.setInterval(SAVE_DEBOUNCE_MS)
-        self.save_timer.timeout.connect(self.save_now)
+        self.save_timer.timeout.connect(self._autosave)
         self.setWindowTitle(self.window_title_text())
         self.setWindowIcon(app.icon)
         width, height, x, y = parse_geometry(geometry or DEFAULT_SCHEDULE_GEOMETRY, (620, 430, 260, 160))
@@ -75,8 +108,8 @@ class ScheduleWindow(TrMixin, RoundedWindow):
         self.sidebar = QFrame()
         self.sidebar.setFixedWidth(134)
         self.sidebar.setStyleSheet(
-            f"QFrame {{ background: {colors['panel2']}; border: none; border-top-left-radius: {self.radius}px; "
-            f"border-bottom-left-radius: {self.radius}px; }}"
+            f"QFrame {{ background: {colors['panel2']}; border: none; border-top-left-radius: {corner(self.radius)}px; "
+            f"border-bottom-left-radius: {corner(self.radius)}px; }}"
         )
         sidebar_layout = QVBoxLayout(self.sidebar)
         sidebar_layout.setContentsMargins(14, 18, 10, 18)
@@ -109,8 +142,8 @@ class ScheduleWindow(TrMixin, RoundedWindow):
 
         self.content = QFrame()
         self.content.setStyleSheet(
-            f"QFrame {{ background: {colors['bg']}; border: none; border-top-right-radius: {self.radius}px; "
-            f"border-bottom-right-radius: {self.radius}px; }}"
+            f"QFrame {{ background: {colors['bg']}; border: none; border-top-right-radius: {corner(self.radius)}px; "
+            f"border-bottom-right-radius: {corner(self.radius)}px; }}"
         )
         content_layout = QVBoxLayout(self.content)
         content_layout.setContentsMargins(18, 14, 18, 16)
@@ -152,7 +185,7 @@ class ScheduleWindow(TrMixin, RoundedWindow):
         self.text.textChanged.connect(self.queue_save)
         self.text.setStyleSheet(
             f"QTextEdit {{ background: {colors['panel']}; color: {colors['text']}; "
-            f"border: 1px solid {colors['border']}; border-radius: 10px; padding: 10px; }}"
+            f"border: 1px solid {colors['border']}; border-radius: {corner(10)}px; padding: 10px; }}"
         )
         add_soft_shadow(self.text, colors, blur=14, alpha=24)
 
@@ -183,7 +216,7 @@ class ScheduleWindow(TrMixin, RoundedWindow):
         self.todo_list = QListWidget()
         self.todo_list.setStyleSheet(
             f"QListWidget {{ background: {colors['panel']}; color: {colors['text']}; border: 1px solid {colors['border']}; "
-            "border-radius: 10px; padding: 6px; outline: none; }}"
+            f"border-radius: {corner(10)}px; padding: 6px; outline: none; }}}}"
             f"QListWidget::item {{ padding: 4px; }}"
         )
         add_soft_shadow(self.todo_list, colors, blur=14, alpha=24)
@@ -203,7 +236,7 @@ class ScheduleWindow(TrMixin, RoundedWindow):
         self.plan_list = QListWidget()
         self.plan_list.setStyleSheet(
             f"QListWidget {{ background: {colors['panel']}; color: {colors['text']}; border: 1px solid {colors['border']}; "
-            "border-radius: 10px; padding: 6px; outline: none; }}"
+            f"border-radius: {corner(10)}px; padding: 6px; outline: none; }}}}"
             f"QListWidget::item {{ padding: 7px; }}"
         )
         add_soft_shadow(self.plan_list, colors, blur=14, alpha=24)
@@ -237,7 +270,7 @@ class ScheduleWindow(TrMixin, RoundedWindow):
         c = self.colors
         return (
             f"QListWidget {{ background: transparent; color: {c['muted']}; border: none; outline: none; }}"
-            f"QListWidget::item {{ border: 1px solid transparent; border-radius: 7px; padding: 9px 10px; margin: 2px 0; }}"
+            f"QListWidget::item {{ border: 1px solid transparent; border-radius: {corner(7)}px; padding: 9px 10px; margin: 2px 0; }}"
             f"QListWidget::item:selected {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['border']}; }}"
             f"QListWidget::item:hover {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['border']}; }}"
         )
@@ -298,7 +331,10 @@ class ScheduleWindow(TrMixin, RoundedWindow):
         """현재 선택된 계획을 삭제합니다."""
         plan = self.selected_plan()
         if plan is not None:
-            self.app.delete_plan(str(plan.get("id", "")))
+            try:
+                self.app.delete_plan(str(plan.get("id", "")))
+            except OSError:
+                QToolTip.showText(QCursor.pos(), self.tr("plan.save_failed", "일정 변경을 저장하지 못했습니다."))
 
     def toggle_recurring_item(self, item: QListWidgetItem) -> None:
         """반복 작업 항목의 완료 여부를 토글합니다."""
@@ -319,21 +355,60 @@ class ScheduleWindow(TrMixin, RoundedWindow):
         c = self.colors
         return (
             f"QPushButton {{ background: {c['panel2']}; color: {c['text']}; border: none; "
-            "border-radius: 6px; padding: 6px 14px; font-weight: 600; }}"
+            f"border-radius: {corner(6)}px; padding: 6px 14px; font-weight: 600; }}}}"
             f"QPushButton:hover {{ background: {c['border']}; }}"
         )
 
-    def save_now(self) -> None:
-        """디바운스를 건너뛰고 즉시 저장합니다."""
+    def save_now(self) -> bool:
+        """디바운스를 건너뛰고 즉시 저장합니다.
+
+        보호 모드라 저장할 수 없으면 편집을 유지한 채 False를 반환하고, 쓰기 실패는
+        ``OSError``로 전달해 백업·복원 전 flush가 실패를 알 수 있게 합니다.
+        """
         if self.save_timer.isActive():
             self.save_timer.stop()
+        if getattr(self.app, "skip_exit_flush", False):
+            return True
         clean = self.text.toPlainText().rstrip()
         if clean == self._loaded_text:
             # 사용자가 고치지 않은 창이 닫히거나 테마가 바뀔 때 다른 경로에서
             # 바뀐 메모를 예전 내용으로 덮어쓰지 않도록 저장을 건너뛴다.
-            return
-        self._loaded_text = clean
+            return True
+        if app_config.runtime_saves_blocked():
+            return False
+        stored = self.app.get_schedule(self.schedule_day)
+        if stored != self._loaded_text:
+            # 편집 중 다른 경로가 같은 날짜를 바꿨다. 덮어쓰지 않고 새 줄을 합친다.
+            merged = merge_external_lines(self._loaded_text, stored, clean)
+            if merged != clean:
+                self._show_merged_text(merged)
+                clean = merged
         self.app.set_schedule(self.schedule_day, clean)
+        self._loaded_text = clean
+        return True
+
+    def has_unsaved_changes(self) -> bool:
+        """화면의 본문이 마지막으로 저장된 본문과 다른지 반환합니다."""
+        return self.text.toPlainText().rstrip() != self._loaded_text
+
+    def _autosave(self) -> None:
+        # 자동 저장 실패는 편집을 유지하고, 닫을 때 사용자에게 선택을 묻는다.
+        try:
+            self.save_now()
+        except OSError:
+            logging.getLogger(__name__).exception("schedule autosave failed")
+
+    def _show_merged_text(self, text: str) -> None:
+        # 합친 줄은 끝에 붙으므로 커서 위치를 그대로 둘 수 있다.
+        position = self.text.textCursor().position()
+        self.text.blockSignals(True)
+        try:
+            self.text.setPlainText(text)
+            cursor = self.text.textCursor()
+            cursor.setPosition(min(position, len(text)))
+            self.text.setTextCursor(cursor)
+        finally:
+            self.text.blockSignals(False)
 
     def reload_from_store(self) -> None:
         """다른 경로에서 메모가 바뀌면 편집 중이 아닐 때만 화면 내용을 갱신합니다."""
@@ -363,13 +438,13 @@ class ScheduleWindow(TrMixin, RoundedWindow):
         self.setStyleSheet(f"QLabel {{ color: {c['text']}; }}")
         if hasattr(self, "sidebar"):
             self.sidebar.setStyleSheet(
-                f"QFrame {{ background: {c['panel2']}; border: none; border-top-left-radius: {self.radius}px; "
-                f"border-bottom-left-radius: {self.radius}px; }}"
+                f"QFrame {{ background: {c['panel2']}; border: none; border-top-left-radius: {corner(self.radius)}px; "
+                f"border-bottom-left-radius: {corner(self.radius)}px; }}"
             )
         if hasattr(self, "content"):
             self.content.setStyleSheet(
-                f"QFrame {{ background: {c['bg']}; border: none; border-top-right-radius: {self.radius}px; "
-                f"border-bottom-right-radius: {self.radius}px; }}"
+                f"QFrame {{ background: {c['bg']}; border: none; border-top-right-radius: {corner(self.radius)}px; "
+                f"border-bottom-right-radius: {corner(self.radius)}px; }}"
             )
         if hasattr(self, "side_date"):
             self.side_date.setStyleSheet(f"color: {c['text']};")
@@ -383,19 +458,19 @@ class ScheduleWindow(TrMixin, RoundedWindow):
         if hasattr(self, "text"):
             self.text.setStyleSheet(
                 f"QTextEdit {{ background: {c['panel']}; color: {c['text']}; "
-                f"border: 1px solid {c['border']}; border-radius: 10px; padding: 10px; }}"
+                f"border: 1px solid {c['border']}; border-radius: {corner(10)}px; padding: 10px; }}"
             )
         if hasattr(self, "todo_list"):
             self.todo_list.setStyleSheet(
                 f"QListWidget {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['border']}; "
-                "border-radius: 10px; padding: 6px; outline: none; }}"
+                f"border-radius: {corner(10)}px; padding: 6px; outline: none; }}}}"
                 f"QListWidget::item {{ padding: 4px; }}"
             )
             self.fill_recurring_tasks()
         if hasattr(self, "plan_list"):
             self.plan_list.setStyleSheet(
                 f"QListWidget {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['border']}; "
-                "border-radius: 10px; padding: 6px; outline: none; }}"
+                f"border-radius: {corner(10)}px; padding: 6px; outline: none; }}}}"
                 f"QListWidget::item {{ padding: 7px; }}"
             )
             self.fill_plans()
@@ -407,18 +482,37 @@ class ScheduleWindow(TrMixin, RoundedWindow):
 
     def apply_language(self) -> None:
         """현재 언어 설정에 맞춰 화면 텍스트를 다시 그립니다."""
-        self.save_now()
+        self._autosave()
+        draft = self.text.toPlainText()
         current_row = self.sidebar_list.currentRow() if hasattr(self, "sidebar_list") else 0
         self.setWindowTitle(self.window_title_text())
         self.build_ui()
+        if draft.rstrip() != self._loaded_text:
+            # 재구성은 저장본을 읽으므로 저장하지 못한 편집을 되돌려 놓는다.
+            self.text.blockSignals(True)
+            self.text.setPlainText(draft)
+            self.text.blockSignals(False)
         if hasattr(self, "sidebar_list") and current_row >= 0:
             self.sidebar_list.setCurrentRow(current_row)
         if self.plan_window and self.plan_window.isVisible():
             self.plan_window.apply_language()
         self.update()
 
+    def _can_close(self) -> bool:
+        try:
+            saved = self.save_now()
+        except OSError:
+            logging.getLogger(__name__).exception("schedule save failed while closing")
+            saved = False
+        # 앱 종료 경로는 트레이 종료에서 이미 물었고, 세션 종료는 기다려 주지 않는다.
+        if saved or getattr(self.app, "force_quit", False):
+            return True
+        return app_ui.confirm_discard_unsaved(self.tr, "editor.save_failed.discard", "저장하지 않고 닫기")
+
     def closeEvent(self, event) -> None:
-        self.save_now()
+        if not self._can_close():
+            event.ignore()
+            return
         self.app.store.unsubscribe("plans", self.fill_plans)
         self.app.store.unsubscribe("schedules", self.reload_from_store)
         self.app.schedule_windows.pop(self.schedule_day.isoformat(), None)
@@ -577,7 +671,7 @@ class PlanWindow(TrMixin, RoundedWindow):
             self.description.setPlainText(self.plan.get("description", ""))
         self.description.setStyleSheet(
             f"QTextEdit {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 10px; padding: 10px; }}"
+            f"border-radius: {corner(10)}px; padding: 10px; }}}}"
         )
         self.inputs.append(self.description)
 
@@ -624,7 +718,7 @@ class PlanWindow(TrMixin, RoundedWindow):
         c = self.colors
         return (
             f"QLineEdit, QDateEdit, QDateTimeEdit, QTimeEdit, QComboBox {{ background: {c['panel2']}; color: {c['text']}; "
-            f"border: 1px solid {c['border']}; border-radius: 8px; padding: 8px 30px 8px 10px; }}"
+            f"border: 1px solid {c['border']}; border-radius: {corner(8)}px; padding: 8px 30px 8px 10px; }}"
             "QComboBox::drop-down { border: none; width: 28px; }"
             "QComboBox::down-arrow { image: none; width: 0; height: 0; }"
         )
@@ -634,7 +728,7 @@ class PlanWindow(TrMixin, RoundedWindow):
         c = self.colors
         return (
             f"QPushButton {{ background: {c['panel2']}; color: {c['text']}; border: none; "
-            "border-radius: 6px; padding: 7px 16px; font-weight: 600; }}"
+            f"border-radius: {corner(6)}px; padding: 7px 16px; font-weight: 600; }}}}"
             f"QPushButton:hover {{ background: {c['border']}; }}"
         )
 
@@ -652,7 +746,7 @@ class PlanWindow(TrMixin, RoundedWindow):
             if isinstance(widget, QTextEdit):
                 widget.setStyleSheet(
                     f"QTextEdit {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['border']}; "
-                    "border-radius: 10px; padding: 10px; }}"
+                    f"border-radius: {corner(10)}px; padding: 10px; }}}}"
                 )
             else:
                 widget.setStyleSheet(self.input_style())
@@ -703,6 +797,10 @@ class PlanWindow(TrMixin, RoundedWindow):
             plan_date = self.start_date.date()
             start = QDateTime(plan_date, self.start_time.time())
             end = QDateTime(plan_date, self.end_time.time())
+            if end < start:
+                # 시간 일정 편집기에는 종료일이 없다. 종료 시각이 시작보다 이르면 빠른 입력과
+                # 같은 뜻(다음 날 새벽에 끝남)으로 저장해 23:00→01:00 일정이 거꾸로 되지 않게 한다.
+                end = end.addDays(1)
         try:
             reminder_minutes = int(self.reminder_combo.currentData())
         except (TypeError, ValueError):
@@ -721,9 +819,13 @@ class PlanWindow(TrMixin, RoundedWindow):
             # 시작 시각이 그대로면 이미 발화한 알림을 다시 울리지 않도록 발화 기록을 보존한다.
             "reminder_fired": (self.plan or {}).get("reminder_fired", ""),
         }
-        if self.plan:
-            self.app.update_plan(plan_data)
-        else:
-            self.app.add_plan(plan_data)
+        try:
+            if self.plan:
+                self.app.update_plan(plan_data)
+            else:
+                self.app.add_plan(plan_data)
+        except OSError:
+            QToolTip.showText(QCursor.pos(), self.tr("plan.save_failed", "일정 변경을 저장하지 못했습니다."))
+            return
         self.close()
 

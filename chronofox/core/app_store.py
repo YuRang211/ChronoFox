@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import date
+
+from chronofox.core.app_config import TASK_OCCURRENCE_SCHEMA_VERSION
 
 _MISSING = object()
 
@@ -15,7 +18,7 @@ class AppStore:
     `store.plans().append(...)` 같은 live-mutation 패턴을 쓸 수 있게 하기 위함이다.
     """
 
-    TOPICS = ("plans", "schedules", "tasks", "alarms", "config", "day", "memo_windows")
+    TOPICS = ("plans", "schedules", "tasks", "alarms", "config", "day", "memo_windows", "memo_content")
 
     def __init__(self, config: dict, data: dict, save_config_fn: Callable[[dict], None], save_data_fn: Callable[[dict], None]) -> None:
         self._config = config
@@ -61,14 +64,64 @@ class AppStore:
         """todo-v3 작업 목록(list_id/name) 메타데이터(live 참조)를 반환합니다(T3)."""
         return self._data.setdefault("task_lists", [])
 
+    def save_task_occurrences(self, tasks: list[dict]) -> None:
+        """Publish an occurrence mutation only after the atomic data write."""
+        payload = {**self._data, "schema_version": TASK_OCCURRENCE_SCHEMA_VERSION, "tasks": tasks}
+        self._save_data(payload)
+        self._data["schema_version"] = TASK_OCCURRENCE_SCHEMA_VERSION
+        self.tasks()[:] = tasks
+        self.notify("tasks")
+
     def alarms(self) -> list:
         """저장된 알람 목록(live 참조)을 반환합니다."""
         return self._data.setdefault("alarms", [])
 
+    def pending_items(self, period: str) -> tuple[str, ...]:
+        pending = self._data.get("pending_items", {})
+        items = pending.get(period, []) if isinstance(pending, dict) else []
+        return tuple(items) if isinstance(items, list) and all(isinstance(item, str) for item in items) else ()
+
+    def add_pending_item(self, period: str, title: str) -> None:
+        self._save_pending({period: [*self.pending_items(period), title]})
+
+    def register_pending_item(self, period: str, index: int, original: str, day: date, title: str) -> bool:
+        items = list(self.pending_items(period))
+        if not 0 <= index < len(items) or items[index] != original:
+            return False
+        items.pop(index)
+        schedules = self.schedules().copy()
+        key = day.isoformat()
+        existing = schedules.get(key, "").rstrip()
+        schedules[key] = f"{existing}\n{title}" if existing else title
+        self._save_pending({period: items}, schedules)
+        self.notify("schedules")
+        return True
+
+    def _save_pending(self, changes: dict, schedules: dict | None = None) -> None:
+        current = self._data.get("pending_items", {})
+        if not isinstance(current, dict) or any(
+            not isinstance(items, list) or not all(isinstance(item, str) for item in items)
+            for items in current.values()
+        ):
+            raise ValueError("Invalid pending items")
+        pending = {**current, **changes}
+        payload = {**self._data, "pending_items": {key: items for key, items in pending.items() if items}}
+        if schedules is not None:
+            payload["schedules"] = schedules
+        # A failed write must leave both the original item and the existing schedule intact.
+        self._save_data(payload)
+        self._data["pending_items"] = payload["pending_items"]
+        if schedules is not None:
+            self.schedules().update(schedules)
+
     # persistence --------------------------------------------------------
+    def save_config(self) -> None:
+        """일정 데이터 쓰기 없이 설정만 디스크에 저장합니다."""
+        self._save_config(self._config)
+
     def save(self) -> None:
         """현재 config/data를 디스크에 저장합니다."""
-        self._save_config(self._config)
+        self.save_config()
         self._save_data(self._data)
 
     # pub/sub --------------------------------------------------------------

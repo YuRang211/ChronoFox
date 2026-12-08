@@ -40,7 +40,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$Version = "0.8.11",
+    [string]$Version = "0.9.0",
     [switch]$SkipInno,
     [switch]$ValidateVersionOnly,
     [string]$SignCertificateThumbprint = "",
@@ -311,6 +311,12 @@ try {
     # 1. Lint gate
     Invoke-Gate "ruff check" {
         python -m ruff check .
+    }
+
+    Invoke-Gate "Rust core build and tests" {
+        cargo build --release --locked --manifest-path "chronofox/native/core/Cargo.toml" --target-dir "out/native-core"
+        if ($LASTEXITCODE -ne 0) { return }
+        cargo test --locked --manifest-path "chronofox/native/core/Cargo.toml" --target-dir "out/native-core"
     }
 
     # 2. Fast-lane test gate (excludes `slow`-marked tests; full suite is a

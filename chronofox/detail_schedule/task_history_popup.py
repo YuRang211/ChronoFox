@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from chronofox.core.task_logic import recurrence_available_on
+from chronofox.ui.app_corners import corner
 from chronofox.ui.app_i18n import TrMixin
 from chronofox.ui.app_ui import app_font, clear_layout
 
@@ -99,15 +100,15 @@ class TaskHistoryPopup(TrMixin, QWidget):
         card_border = c["border"] if is_dark else "#CBD5E1"
         self.setStyleSheet(
             f"QWidget#taskHistoryPopup {{ background: transparent; }}"
-            f"QFrame#popupCard {{ background: {card_bg}; border: 1px solid {card_border}; border-radius: 16px; }}"
+            f"QFrame#popupCard {{ background: {card_bg}; border: 1px solid {card_border}; border-radius: {corner(16)}px; }}"
             f"QScrollArea, QScrollArea > QWidget > QWidget, QScrollArea QWidget#qt_scrollarea_viewport {{ background: {card_bg}; border: none; }}"
             f"QLabel {{ color: {c['text_soft']}; background: transparent; }}"
             f"QPushButton {{ color: {c['text_soft']}; background: {c['panel2']}; "
-            f"border: 1px solid {c['border']}; border-radius: 8px; padding: 6px; font-weight: 500; }}"
+            f"border: 1px solid {c['border']}; border-radius: {corner(8)}px; padding: 6px; font-weight: 500; }}"
             f"QPushButton:hover {{ background: {c['hover']}; border-color: {c['accent']}; color: {c['text']}; }}"
-            f"QPushButton#historySlot {{ border-radius: 8px; }}"
+            f"QPushButton#historySlot {{ border-radius: {corner(8)}px; }}"
             f"QPushButton#cancelCompletion {{ background: transparent; color: #ef4444; border: 1px solid #fca5a5; "
-            f"border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 600; }}"
+            f"border-radius: {corner(6)}px; padding: 4px 10px; font-size: 11px; font-weight: 600; }}"
             f"QPushButton#cancelCompletion:hover {{ background: rgba(239, 68, 68, 0.1); border-color: #ef4444; }}"
         )
         root = QVBoxLayout(self.card)
@@ -133,7 +134,7 @@ class TaskHistoryPopup(TrMixin, QWidget):
         period_badge.setFont(app_font(9, QFont.Bold))
         period_badge.setStyleSheet(
             f"background: {c['panel2']}; color: {c['accent']}; "
-            f"border: 1px solid {c['border']}; border-radius: 9px; padding: 2px 8px;"
+            f"border: 1px solid {c['border']}; border-radius: {corner(9)}px; padding: 2px 8px;"
         )
         header_row.addWidget(period_badge)
         header_row.addStretch()
@@ -151,7 +152,7 @@ class TaskHistoryPopup(TrMixin, QWidget):
         self.stats_card.setTextFormat(Qt.RichText)
         self.stats_card.setFont(app_font(9, QFont.DemiBold))
         self.stats_card.setStyleSheet(
-            f"background: {c['panel2']}; border: 1px solid {c['border']}; border-radius: 8px; "
+            f"background: {c['panel2']}; border: 1px solid {c['border']}; border-radius: {corner(8)}px; "
             f"padding: 6px 10px; color: {c['text']};"
         )
         root.addWidget(self.stats_card)
@@ -208,7 +209,7 @@ class TaskHistoryPopup(TrMixin, QWidget):
         self.record_details.setContentsMargins(6, 6, 6, 6)
         self.record_details.setSpacing(4)
         details.setStyleSheet(
-            f"background: {c['panel2']}; border: 1px solid {c['border']}; border-radius: 8px;"
+            f"background: {c['panel2']}; border: 1px solid {c['border']}; border-radius: {corner(8)}px;"
         )
         details_scroll.setWidget(details)
         root.addWidget(details_scroll)
@@ -224,7 +225,7 @@ class TaskHistoryPopup(TrMixin, QWidget):
         close.clicked.connect(self.close)
         close.setStyleSheet(
             f"QPushButton {{ background: {c['panel2']}; color: {c['text']}; "
-            f"border: 1px solid {c['border']}; border-radius: 8px; padding: 7px; font-weight: 600; }}"
+            f"border: 1px solid {c['border']}; border-radius: {corner(8)}px; padding: 7px; font-weight: 600; }}"
             f"QPushButton:hover {{ background: {c['hover']}; border-color: {c['accent']}; }}"
         )
         root.addWidget(close)
@@ -313,12 +314,12 @@ class TaskHistoryPopup(TrMixin, QWidget):
         if records:
             button.setStyleSheet(
                 f"background: {c['today_bg']}; color: {c['accent']}; "
-                f"border: 1.5px solid {c['accent']}; font-weight: bold; border-radius: 8px;"
+                f"border: 1.5px solid {c['accent']}; font-weight: bold; border-radius: {corner(8)}px;"
             )
         else:
             button.setStyleSheet(
                 f"background: {c['panel2']}; color: {c['text_soft']}; "
-                f"border: 1px solid {c['border']}; border-radius: 8px; font-weight: 500;"
+                f"border: 1px solid {c['border']}; border-radius: {corner(8)}px; font-weight: 500;"
             )
         if self.period == "daily":
             button.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -416,7 +417,7 @@ class TaskHistoryPopup(TrMixin, QWidget):
             f"QFrame#decadeProgressCard {{ "
             f"background: {c['today_bg']}; "
             f"border: 1px solid {c['border']}; "
-            f"border-radius: 10px; }}"
+            f"border-radius: {corner(10)}px; }}"
         )
         p_layout = QVBoxLayout(progress_card)
         p_layout.setContentsMargins(12, 10, 12, 10)
@@ -443,8 +444,8 @@ class TaskHistoryPopup(TrMixin, QWidget):
         p_bar.setRange(0, 100)
         p_bar.setValue(pct)
         p_bar.setStyleSheet(
-            f"QProgressBar {{ background: {c['panel2']}; border: none; border-radius: 3px; max-height: 6px; }}"
-            f"QProgressBar::chunk {{ background: {c['accent']}; border-radius: 3px; }}"
+            f"QProgressBar {{ background: {c['panel2']}; border: none; border-radius: {corner(3)}px; max-height: 6px; }}"
+            f"QProgressBar::chunk {{ background: {c['accent']}; border-radius: {corner(3)}px; }}"
         )
         p_layout.addWidget(p_bar)
 
@@ -478,7 +479,7 @@ class TaskHistoryPopup(TrMixin, QWidget):
             button.setStyleSheet(
                 f"QPushButton#historySlot {{ "
                 f"background: {c['today_bg']}; color: {c['accent']}; "
-                f"border: 1.5px solid {c['accent']}; border-radius: 10px; "
+                f"border: 1.5px solid {c['accent']}; border-radius: {corner(10)}px; "
                 f"padding: 6px 2px; min-height: 50px; font-weight: bold; }}"
                 f"QPushButton#historySlot:hover {{ background: {c['hover']}; border-color: {c['accent']}; }}"
             )
@@ -488,7 +489,7 @@ class TaskHistoryPopup(TrMixin, QWidget):
             button.setStyleSheet(
                 f"QPushButton#historySlot {{ "
                 f"background: {c['today_bg']}; color: {c['accent']}; "
-                f"border: 2px solid {c['accent']}; border-radius: 10px; "
+                f"border: 2px solid {c['accent']}; border-radius: {corner(10)}px; "
                 f"padding: 6px 2px; min-height: 50px; font-weight: bold; }}"
                 f"QPushButton#historySlot:hover {{ background: {c['hover']}; }}"
             )
@@ -497,7 +498,7 @@ class TaskHistoryPopup(TrMixin, QWidget):
             button.setStyleSheet(
                 f"QPushButton#historySlot {{ "
                 f"background: {c['panel2']}; color: {c['muted2']}; "
-                f"border: 1px solid {c['border']}; border-radius: 10px; "
+                f"border: 1px solid {c['border']}; border-radius: {corner(10)}px; "
                 f"padding: 6px 2px; min-height: 50px; font-weight: 500; }}"
                 f"QPushButton#historySlot:hover {{ background: {c['hover']}; }}"
             )
@@ -506,7 +507,7 @@ class TaskHistoryPopup(TrMixin, QWidget):
             button.setStyleSheet(
                 f"QPushButton#historySlot {{ "
                 f"background: {c['panel2']}; color: {c['text_soft']}; "
-                f"border: 1px solid {c['border']}; border-radius: 10px; "
+                f"border: 1px solid {c['border']}; border-radius: {corner(10)}px; "
                 f"padding: 6px 2px; min-height: 50px; font-weight: 500; }}"
                 f"QPushButton#historySlot:hover {{ background: {c['hover']}; border-color: {c['accent']}; }}"
             )

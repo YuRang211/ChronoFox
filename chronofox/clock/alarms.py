@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
@@ -188,7 +189,17 @@ class ClockAlarmMixin:
         if not hasattr(self, "_alert_queue"):
             self._alert_queue = []
         self._alert_queue.append((alarm, message))
-        self._drain_alert_queue()
+        if len(self._alert_queue) == 1 and not getattr(self, "_alert_active", False):
+            # 팝업의 중첩 이벤트 루프에 들어가기 전에 스케줄러 tick을 반환한다.
+            QTimer.singleShot(0, self, self._drain_alert_queue)
+
+    def enqueue_plain_alert(self, message: str) -> None:
+        """타이머 종료처럼 알람이 아닌 알림도 같은 큐로 보내 모달이 겹치지 않게 한다."""
+        if not hasattr(self, "_alert_queue"):
+            self._alert_queue = []
+        self._alert_queue.append((None, message))
+        if len(self._alert_queue) == 1 and not getattr(self, "_alert_active", False):
+            QTimer.singleShot(0, self, self._drain_alert_queue)
 
     def _drain_alert_queue(self) -> None:
         """`_alert_active` 가드로 한 번에 모달 하나만 표시한다 (D6, S5)."""
@@ -200,10 +211,18 @@ class ClockAlarmMixin:
         alarm, message = queue.pop(0)
         self._alert_active = True
         try:
-            self.trigger_alarm(alarm, message)
+            if alarm is None:
+                self.show_alert(message)
+            else:
+                self.trigger_alarm(alarm, message)
+        except Exception:
+            logging.getLogger(__name__).exception("alarm presentation failed")
+            if alarm is not None:
+                self.on_scheduler_alarms_missed([alarm])
         finally:
             self._alert_active = False
-        self._drain_alert_queue()
+            if queue:
+                QTimer.singleShot(0, self, self._drain_alert_queue)
 
     def on_scheduler_alarms_missed(self, alarms: list[dict]) -> None:
         """NotificationScheduler.on_alarms_missed 콜백. 모달 대신 트레이 요약 1건 (D3).

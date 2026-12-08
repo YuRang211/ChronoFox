@@ -17,9 +17,8 @@ from datetime import date
 from functools import partial
 
 from PySide6.QtCore import QDate, Qt
-from PySide6.QtGui import QFont, QIcon
+from PySide6.QtGui import QCursor, QFont, QIcon
 from PySide6.QtWidgets import (
-    QCheckBox,
     QDateEdit,
     QFrame,
     QHBoxLayout,
@@ -27,11 +26,12 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
-from chronofox.core.task_logic import is_active, is_completed, is_upcoming, recurrence_available_on
+from chronofox.core.task_logic import is_active, is_completed, is_my_day, is_upcoming, recurrence_available_on, task_date_group
 from chronofox.core.task_logic import normalize_task as _normalize_task
 from chronofox.core.task_logic import task_streak as _task_streak
 from chronofox.core.todo_logic import (
@@ -42,11 +42,20 @@ from chronofox.core.todo_logic import (
     last_completed_key,
     steps_progress,
 )
+from chronofox.ui.app_corners import corner
 from chronofox.ui.app_theme import DANGER_COLOR, IMPORTANT_STAR_COLOR
 from chronofox.ui.app_ui import app_font, clear_layout, meta_segments_html
 
-from .task_editor import TaskEditorWindow, TaskNotesEdit
-from .widgets import stroke_icon
+from .task_editor import TaskEditorWindow, TaskNotesEdit, confirm_recurrence_change
+from .widgets import MarkedCheckBox, stroke_icon
+
+DATE_GROUP_HEADERS = (
+    ("overdue", "todo.section.overdue", "기한 경과 {n}"),
+    ("today", "todo.section.today", "오늘 {n}"),
+    ("upcoming", "todo.section.upcoming", "예정 {n}"),
+    ("undated", "todo.section.undated", "기한 없음 {n}"),
+)
+UPCOMING_PAGE_SIZE = 48
 
 
 def _connect_settled_date(date_edit: QDateEdit, commit) -> None:
@@ -63,8 +72,9 @@ def _connect_settled_date(date_edit: QDateEdit, commit) -> None:
         if value == committed_date:
             return
         # 커밋이 패널을 재구성하며 focus-out을 일으켜도 같은 입력을 두 번 저장하지 않는다.
-        committed_date = value
-        commit()
+        previous, committed_date = committed_date, value
+        if commit() is False:
+            committed_date = previous
 
     date_edit.dateChanged.connect(
         lambda _value: commit_changed_date() if not date_edit.hasFocus() or date_edit.calendarWidget().isVisible() else None
@@ -83,42 +93,39 @@ class TasksSectionMixin:
         return labels.get(period, period)
 
     def task_is_today(self, task: dict) -> bool:
-        """오늘 마감이거나 매일 반복인 미완료 작업인지 반환합니다."""
-        if not is_active(task) or is_upcoming(task, date.today()):
+        """오늘 필터에 포함할 나의 하루·오늘 일정·진행 중인 매일 반복을 판정합니다."""
+        today = date.today()
+        if not is_active(task):
+            return False
+        if is_my_day(task, today):
+            return True
+        if is_upcoming(task, today):
             return False
         if task.get("recurrence") is not None:
             available = recurrence_available_on(task)
-            return available == date.today() or task["recurrence"].get("period") == "daily"
-        return task.get("due") == date.today().isoformat()
+            return available == today or (not task.get("series_id") and task["recurrence"].get("period") == "daily")
+        return task.get("due") == today.isoformat()
 
     def task_active_list(self, mode: str) -> list[dict]:
         """필터별 활성 목록을 예정 여부와 무관하게 서비스 순서로 반환합니다."""
+        if mode == "completed":
+            return []
         service = self.app.task_service
-        rows = [task for task in service.current_tasks()
-                if not is_completed(task) or task.get("recurrence") is not None]
+        rows = service.occurrence_rows()
         if mode == "myday":
             return [task for task in rows if task.get("my_day_date") == date.today().isoformat()]
         if mode == "important":
             return [task for task in rows if task.get("important")]
-        if mode == "completed":
-            return []
         if mode == "today":
-            return [task for task in rows if self.task_is_today(task) or (
-                is_completed(task) and task.get("recurrence") is not None and (
-                    task["recurrence"].get("period") == "daily"
-                    or recurrence_available_on(task) == date.today()
-                )
-            )]
+            return [task for task in rows if self.task_is_today(task)]
         return rows
 
     def task_mode_lists(self, mode: str) -> tuple[list[dict], list[dict]]:
-        """선택한 필터의 현재 미완료·완료 목록을 반환하며 미래 반복은 제외합니다."""
-        pending = [task for task in self.task_active_list(mode) if not is_upcoming(task, date.today())]
+        """선택한 필터의 미완료 회차와 완료 이력을 각각 반환합니다."""
+        pending = self.task_active_list(mode)
         # 안정 정렬이라 같은 우선순위 안에서는 서비스의 수동 order를 유지한다.
         pending.sort(key=self.task_pending_rank)
         done = self.app.task_service.smart_list_completed() if mode in {"all", "completed"} else []
-        if mode == "all":
-            done = [task for task in done if task.get("recurrence") is None]
         return pending, done
 
     def task_pending_rank(self, task: dict) -> tuple[bool, bool]:
@@ -138,10 +145,15 @@ class TasksSectionMixin:
             if not done:
                 available = recurrence_available_on(task)
                 if available is not None:
-                    is_next = bool(recurrence.get("streak_keys"))
-                    key = "todo.meta.next_date" if is_next else "todo.meta.start_date"
-                    fallback = "다음 {date}" if is_next else "시작 {date}"
+                    if task.get("series_id"):
+                        key, fallback = "todo.meta.occurrence_date", "예정 {date}"
+                    elif recurrence.get("streak_keys"):
+                        key, fallback = "todo.meta.next_date", "다음 {date}"
+                    else:
+                        key, fallback = "todo.meta.start_date", "시작 {date}"
                     segments.append((self.tr(key, fallback, date=available.isoformat()), "normal"))
+                    if available < today:
+                        segments.append((self.tr("todo.meta.schedule_overdue", "예정일 지남"), "danger"))
             streak = _task_streak(task, today)
             if streak >= 2:
                 streak_key, streak_fallback = TASK_META_STREAK_KEYS.get(
@@ -203,7 +215,7 @@ class TasksSectionMixin:
         c = self.colors
         self.view_buttons = {}
         bar = QHBoxLayout()
-        bar.setSpacing(12)
+        bar.setSpacing(9)
 
         title = QLabel(self.tr("detail.tasks.title", "Todo"))
         title.setFont(app_font(15, QFont.Bold))
@@ -211,7 +223,7 @@ class TasksSectionMixin:
 
         self.task_filter_buttons: dict[str, QPushButton] = {}
         filter_row = QHBoxLayout()
-        filter_row.setSpacing(8)
+        filter_row.setSpacing(6)
         for key, label_key, fallback in TASK_FILTER_CHOICES:
             button = QPushButton(self.tr(label_key, fallback))
             button.setCursor(Qt.PointingHandCursor)
@@ -226,14 +238,14 @@ class TasksSectionMixin:
         add_button.clicked.connect(self.add_task_item)
         add_button.setStyleSheet(
             f"QPushButton {{ background: {c['pill']}; color: {c['pill_text']}; border: none; "
-            "border-radius: 9px; padding: 0 16px; font-weight: 700; }}"
+            f"border-radius: {corner(9)}px; padding: 0 16px; font-weight: 700; }}}}"
             f"QPushButton:hover {{ background: {c['accent']}; color: #ffffff; }}"
         )
 
         close_button = self.icon_only_button("close", self.close)
 
         bar.addWidget(title)
-        bar.addSpacing(8)
+        bar.addSpacing(5)
         bar.addLayout(filter_row)
         bar.addStretch()
         bar.addWidget(add_button)
@@ -285,8 +297,8 @@ class TasksSectionMixin:
         self.refresh_tasks_view()
 
     def toggle_tasks_upcoming_section(self) -> None:
-        """미래 반복 작업의 예정 섹션 접힘 상태를 세션 동안 유지합니다."""
-        self.tasks_upcoming_collapsed = not getattr(self, "tasks_upcoming_collapsed", True)
+        """예정 섹션의 접힘 상태를 세션 동안 유지합니다."""
+        self.tasks_upcoming_collapsed = not getattr(self, "tasks_upcoming_collapsed", False)
         self.refresh_tasks_view()
 
     def make_task_section_header(self, text: str, *, toggle: bool = False, upcoming: bool = False) -> QWidget:
@@ -299,14 +311,15 @@ class TasksSectionMixin:
         layout = QHBoxLayout(row)
         layout.setContentsMargins(4, 2, 4, 2)
         if toggle or upcoming:
-            collapsed = getattr(self, "tasks_upcoming_collapsed" if upcoming else "tasks_done_collapsed", True)
+            collapsed = (getattr(self, "tasks_upcoming_collapsed", False) if upcoming
+                         else getattr(self, "tasks_done_collapsed", True))
             arrow = "▶" if collapsed else "▼"
             button = QPushButton(f"{arrow}  {text}")
             button.setCursor(Qt.PointingHandCursor)
             button.setFixedHeight(26)
             button.setStyleSheet(
-                f"QPushButton {{ background: transparent; color: {c['muted']}; border: none; border-radius: 6px; "
-                "font-size: 11px; font-weight: 500; text-align: left; padding: 4px 8px; }}"
+                f"QPushButton {{ background: transparent; color: {c['muted']}; border: none; border-radius: {corner(6)}px; "
+                "font-size: 11px; font-weight: 500; text-align: left; padding: 4px 8px; }"
                 f"QPushButton:hover {{ background: {c['hover']}; color: {c['text_soft']}; }}"
             )
             button.clicked.connect(self.toggle_tasks_upcoming_section if upcoming else self.toggle_tasks_done_section)
@@ -321,8 +334,7 @@ class TasksSectionMixin:
     def refresh_tasks_view(self) -> None:
         """작업 목록을 현재 데이터/필터로 다시 그립니다.
 
-        필터 판정은 ``task_mode_lists(self.task_filter)``에 모아 목록과 Today가 같은
-        TaskService 정렬 계약을 사용한다."""
+        보이는 미처리 회차는 날짜 그룹에, 완료 기록은 완료일별로 표시합니다."""
         if self.section != "tasks" or not hasattr(self, "tasks_box"):
             return
         history = getattr(self, "task_history_popup", None)
@@ -331,8 +343,7 @@ class TasksSectionMixin:
         clear_layout(self.tasks_box)
         self.app.task_service.ensure_task_order()
         pending, done = self.task_mode_lists(self.task_filter)
-        upcoming = [task for task in self.task_active_list(self.task_filter) if is_upcoming(task, date.today())]
-        if not pending and not done and not upcoming:
+        if not pending and not done:
             key = "detail.tasks.empty" if self.task_filter == "all" else "detail.tasks.empty_filter"
             empty = QLabel(self.tr(key, "해야 할 일이 없습니다."))
             empty.setWordWrap(True)
@@ -340,26 +351,47 @@ class TasksSectionMixin:
             self.tasks_box.addWidget(empty)
             self.tasks_box.addStretch()
             return
-        # 완료 필터는 이력을 바로 열고 일반 필터는 현재 작업에 집중한다.
         if self.task_filter == "completed":
             self.add_completed_task_groups(done)
         else:
-            if pending:
-                self.tasks_box.addWidget(self.make_task_section_header(self.tr("todo.section.current", "현재 Todo")))
-                for task in pending:
-                    self.tasks_box.addWidget(self.make_task_row(task))
-            if upcoming:
-                label = self.tr("todo.section.upcoming", "예정 {n}", n=len(upcoming))
-                self.tasks_box.addWidget(self.make_task_section_header(label, upcoming=True))
-                if not getattr(self, "tasks_upcoming_collapsed", True):
-                    for task in upcoming:
+            today = date.today()
+            groups: dict[str, list[dict]] = {}
+            for task in pending:
+                groups.setdefault(task_date_group(task, today), []).append(task)
+            for group, key, fallback in DATE_GROUP_HEADERS:
+                rows = groups.get(group)
+                if not rows:
+                    continue
+                upcoming = group == "upcoming"
+                header = self.make_task_section_header(self.tr(key, fallback, n=len(rows)), upcoming=upcoming)
+                header.setProperty("taskDateGroup", group)
+                self.tasks_box.addWidget(header)
+                if upcoming and getattr(self, "tasks_upcoming_collapsed", False):
+                    continue
+                if upcoming:
+                    rows.sort(key=lambda task: recurrence_available_on(task) or date.fromisoformat(task["due"]))
+                    count = getattr(self, "tasks_upcoming_limit", UPCOMING_PAGE_SIZE)
+                    remaining = len(rows) - count
+                    for task in rows[:count]:
                         self.tasks_box.addWidget(self.make_task_row(task))
+                    if remaining > 0:
+                        more = QPushButton(self.tr("todo.section.show_more", "예정 더 보기 ({n})", n=remaining))
+                        more.setStyleSheet(self.task_edit_style())
+                        more.clicked.connect(self.show_more_upcoming_tasks)
+                        self.tasks_box.addWidget(more)
+                    continue
+                for task in rows:
+                    self.tasks_box.addWidget(self.make_task_row(task))
             if done:
                 label = self.tr("todo.section.done", "완료됨 {n}", n=len(done))
                 self.tasks_box.addWidget(self.make_task_section_header(label, toggle=True))
                 if not getattr(self, "tasks_done_collapsed", True):
                     self.add_completed_task_groups(done)
         self.tasks_box.addStretch()
+
+    def show_more_upcoming_tasks(self) -> None:
+        self.tasks_upcoming_limit = getattr(self, "tasks_upcoming_limit", UPCOMING_PAGE_SIZE) + UPCOMING_PAGE_SIZE
+        self.refresh_tasks_view()
 
     def add_completed_task_groups(self, done: list[dict]) -> None:
         """실제 완료일별로 이력을 묶고 최근 완료일부터 표시합니다."""
@@ -381,7 +413,7 @@ class TasksSectionMixin:
         row.setObjectName("taskRow")
         row.setCursor(Qt.PointingHandCursor)
         row.setStyleSheet(
-            f"QFrame#taskRow {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 10px; }}"
+            f"QFrame#taskRow {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: {corner(10)}px; }}"
         )
         row.mousePressEvent = (  # type: ignore[assignment]
             lambda _event, t=task: self.select_task_detail(t)
@@ -390,9 +422,12 @@ class TasksSectionMixin:
         layout.setContentsMargins(12, 9, 10, 9)
         layout.setSpacing(10)
 
-        check = QCheckBox()
+        check = MarkedCheckBox(self.colors)
         check.setChecked(done)
-        check.setCursor(Qt.PointingHandCursor)
+        can_complete = not (self.app.task_service.locked() or is_upcoming(task, date.today()))
+        check.setEnabled(can_complete)
+        if can_complete:
+            check.setCursor(Qt.PointingHandCursor)
         check.setStyleSheet(self.task_checkbox_style())
         check.toggled.connect(lambda checked, t=task: self.toggle_task_done(t, checked))
 
@@ -401,6 +436,7 @@ class TasksSectionMixin:
         texts.setSpacing(2)
         title = QLabel(task.get("text", "") or self.tr("detail.untitled", "(제목 없음)"))
         title.setFont(app_font(11, QFont.Bold))
+        title.setWordWrap(True)
         strike = "text-decoration: line-through;" if done else ""
         title.setStyleSheet(f"color: {c['muted2'] if done else c['text_soft']}; background: transparent; {strike}")
         segments = self.task_meta_text(task)
@@ -408,6 +444,7 @@ class TasksSectionMixin:
         meta = QLabel(meta_html)
         meta.setTextFormat(Qt.RichText)
         meta.setFont(app_font(8))
+        meta.setWordWrap(True)
         meta.setStyleSheet(f"color: {c['muted2']}; background: transparent;")
         texts.addWidget(title)
         texts.addWidget(meta)
@@ -444,6 +481,7 @@ class TasksSectionMixin:
     def set_task_filter(self, mode: str) -> None:
         """작업 목록 필터(전체/오늘/중요 등)를 설정합니다."""
         self.task_filter = mode
+        self.tasks_upcoming_limit = UPCOMING_PAGE_SIZE
         for key, button in getattr(self, "task_filter_buttons", {}).items():
             button.setStyleSheet(self.task_filter_style(key == mode))
         self.refresh_tasks_view()
@@ -497,12 +535,12 @@ class TasksSectionMixin:
 
     # D6 — 상세 패널 -----------------------------------------------------
     def select_task_detail(self, task: dict) -> None:
-        """작업 행을 클릭하면 우측 "한눈에 보기" 패널을 상세 편집 화면으로 전환합니다(D6)."""
+        """작업 행을 클릭하면 우측 상세 편집 패널을 엽니다(D6)."""
         self.selected_task = task
         self.refresh_side_panel()
 
     def close_task_detail(self) -> None:
-        """상세 패널의 뒤로가기 — 한눈에 보기 패널로 복귀합니다(D6)."""
+        """상세 패널의 뒤로가기 — 우측 패널을 닫습니다(D6)."""
         self.selected_task = None
         self.refresh_side_panel()
 
@@ -517,7 +555,6 @@ class TasksSectionMixin:
         task = self.app.task_service.find_task(str(self.selected_task.get("id", "")))
         if task is None:
             self.selected_task = None
-            self.build_context_panel(layout)
             return
         self.selected_task = task
         _normalize_task(task)
@@ -544,23 +581,32 @@ class TasksSectionMixin:
         layout.addWidget(title_input)
 
         recurrence = task.get("recurrence")
-        period_label = QLabel(self.task_period_label(recurrence.get("period") if recurrence else None))
+        series_id = task.get("series_id")
+        series = self.app.task_service.find_task(series_id) if series_id else None
+        description = self.task_period_label(recurrence.get("period") if recurrence else None)
+        if series_id:
+            description = self.tr("todo.detail.single_occurrence", "{period} · 이 회차만 편집", period=description)
+        period_label = QLabel(description)
         period_label.setStyleSheet(f"color: {c['muted2']}; background: transparent; font-size: 10px; font-weight: 700;")
         layout.addWidget(period_label)
 
-        edit = QPushButton(self.tr("todo.detail.edit_schedule", "반복 설정 수정"))
-        edit.setFixedHeight(28)
-        edit.setCursor(Qt.PointingHandCursor)
-        edit.setStyleSheet(self.task_edit_style())
-        edit.clicked.connect(lambda _checked=False: self.edit_task_item(task))
-        layout.addWidget(edit)
+        if series or not series_id:
+            edit = QPushButton(
+                self.tr("todo.detail.edit_series", "반복 전체 설정") if series
+                else self.tr("todo.detail.edit_schedule", "반복 설정 수정")
+            )
+            edit.setFixedHeight(28)
+            edit.setCursor(Qt.PointingHandCursor)
+            edit.setStyleSheet(self.task_edit_style())
+            edit.clicked.connect(lambda _checked=False: self.edit_task_item(series or task))
+            layout.addWidget(edit)
 
-        important_check = QCheckBox(self.tr("todo.filter.important", "중요"))
+        important_check = MarkedCheckBox(self.colors, self.tr("todo.filter.important", "중요"))
         important_check.setStyleSheet(self.task_checkbox_label_style())
         important_check.setChecked(bool(task.get("important")))
         important_check.toggled.connect(lambda _checked: self._toggle_detail_important(task))
         layout.addWidget(important_check)
-        my_day_check = QCheckBox(self.tr("todo.editor.myday", "나의 하루에 추가"))
+        my_day_check = MarkedCheckBox(self.colors, self.tr("todo.editor.myday", "나의 하루에 추가"))
         my_day_check.setStyleSheet(self.task_checkbox_label_style())
         my_day_check.setChecked(task.get("my_day_date") == date.today().isoformat())
         my_day_check.toggled.connect(lambda _checked: self._toggle_detail_my_day(task))
@@ -572,14 +618,17 @@ class TasksSectionMixin:
         due_date.setDisplayFormat("yyyy-MM-dd")
         due_date.setStyleSheet(self.task_detail_input_style())
         if recurrence is not None:
-            start_label = QLabel(self.tr("todo.editor.start_date", "시작일"))
+            start_label = QLabel(
+                self.tr("todo.detail.occurrence_date", "예정일") if series_id
+                else self.tr("todo.editor.start_date", "시작일")
+            )
             start_label.setStyleSheet(f"color: {c['text_soft']}; background: transparent; font-size: 10px;")
             available = recurrence_available_on(task)
             due_date.setDate(QDate(available.year, available.month, available.day) if available else QDate.currentDate())
             _connect_settled_date(due_date, lambda: self._commit_detail_start(task, due_date))
             due_row.addWidget(start_label)
         else:
-            due_check = QCheckBox(self.tr("todo.editor.due", "마감일"))
+            due_check = MarkedCheckBox(self.colors, self.tr("todo.editor.due", "마감일"))
             due_check.setStyleSheet(self.task_checkbox_label_style())
             due_value = str(task.get("due") or "")
             parsed = QDate.fromString(due_value, "yyyy-MM-dd")
@@ -633,7 +682,7 @@ class TasksSectionMixin:
         row_layout = QHBoxLayout(row)
         row_layout.setContentsMargins(0, 0, 0, 0)
         row_layout.setSpacing(6)
-        check = QCheckBox(step.get("text", ""))
+        check = MarkedCheckBox(self.colors, step.get("text", ""))
         check.setStyleSheet(self.task_checkbox_label_style())
         check.setChecked(bool(step.get("done")))
         step_id = str(step.get("id", ""))
@@ -651,34 +700,51 @@ class TasksSectionMixin:
         """패널이 만들어진 뒤 교체됐을 수 있는 task dict 대신 저장소의 현재 항목을 돌려줍니다."""
         return self.app.task_service.find_task(str(task.get("id", ""))) or task
 
-    def _commit_detail_field(self, task: dict, field: str, value: str) -> None:
+    def _commit_detail_field(self, task: dict, field: str, value: str) -> bool:
         """제목(text)/메모(notes) 필드 편집을 커밋합니다(공백 트림 후 비교, 무변경이면 무시)."""
         task = self._live_task(task)
         value = value.strip()
         if not value and field == "text":
-            return
+            return False
         if value == str(task.get(field, "")).strip():
-            return
-        self.app.task_service.update_task(task.get("id", ""), **{field: value})
+            return True
+        return self._save_task_detail(task, **{field: value})
 
-    def _commit_detail_due(self, task: dict, due_check: QCheckBox, due_date: QDateEdit) -> None:
+    def _save_task_detail(self, task: dict, **fields) -> bool:
+        service = self.app.task_service
+        try:
+            if service.update_task(task.get("id", ""), **fields) is not None:
+                return True
+        except OSError:
+            pass
+        key = "editor.save_failed.read_only" if service.locked() else "todo.detail.save_failed"
+        QToolTip.showText(QCursor.pos(), self.tr(key, "할 일 변경을 저장할 수 없습니다."))
+        return False
+
+    def _commit_detail_due(self, task: dict, due_check: MarkedCheckBox, due_date: QDateEdit) -> None:
         task = self._live_task(task)
         due = due_date.date().toString("yyyy-MM-dd") if due_check.isChecked() else None
         if due == task.get("due"):
             return
         self.app.task_service.update_task(task.get("id", ""), due=due)
 
-    def _commit_detail_start(self, task: dict, start_date: QDateEdit) -> None:
+    def _commit_detail_start(self, task: dict, start_date: QDateEdit) -> bool:
         """반복 날짜 변경은 이전 마감일·완료 이력을 보존하고 반복 기준만 갱신합니다."""
         task = self._live_task(task)
         recurrence = task.get("recurrence")
         if recurrence is None:
-            return
+            return False
         value = start_date.date().toString("yyyy-MM-dd")
         if value == recurrence.get("start_date"):
-            return
+            return True
+        if task.get("series_id"):
+            return self._save_task_detail(task, occurrence_date=value)
         updated = {**recurrence, "start_date": value, "anchor_day": start_date.date().day()}
-        self.app.task_service.update_task(task.get("id", ""), recurrence=updated)
+        count = self.app.task_service.displaced_occurrence_count(task["id"], updated)
+        if count and not confirm_recurrence_change(self, count):
+            self.refresh_side_panel()
+            return False
+        return self._save_task_detail(task, recurrence=updated)
 
     def _toggle_detail_important(self, task: dict) -> None:
         self.app.task_service.toggle_important(task.get("id", ""))
@@ -702,11 +768,11 @@ class TasksSectionMixin:
         if active:
             return (
                 f"QPushButton {{ background: {c['accent']}; color: #ffffff; border: none; "
-            "border-radius: 9px; padding: 5px 11px; font-weight: 700; }"
+                f"border-radius: {corner(9)}px; padding: 5px 8px; font-size: 11px; font-weight: 700; }}"
             )
         return (
             f"QPushButton {{ background: {c['panel2']}; color: {c['muted']}; border: 1px solid {c['border']}; "
-            "border-radius: 9px; padding: 5px 11px; font-weight: 600; }"
+            f"border-radius: {corner(9)}px; padding: 5px 8px; font-size: 11px; font-weight: 600; }}"
             f"QPushButton:hover {{ color: {c['text']}; }}"
         )
 
@@ -715,7 +781,7 @@ class TasksSectionMixin:
         c = self.colors
         return (
             f"QLineEdit {{ background: {c['panel']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 9px; padding: 8px 10px; }"
+            f"border-radius: {corner(9)}px; padding: 8px 10px; }}"
         )
 
     def task_checkbox_style(self) -> str:
@@ -723,9 +789,10 @@ class TasksSectionMixin:
         c = self.colors
         return (
             f"QCheckBox {{ spacing: 0; }}"
-            f"QCheckBox::indicator {{ width: 18px; height: 18px; border: 1px solid {c['faint']}; border-radius: 6px; "
+            f"QCheckBox::indicator {{ width: 18px; height: 18px; border: 1px solid {c['faint']}; border-radius: {corner(6)}px; "
             f"background: {c['panel2']}; }}"
             f"QCheckBox::indicator:checked {{ background: {c['accent']}; border: 1px solid {c['accent']}; }}"
+            f"QCheckBox::indicator:disabled:unchecked {{ background: transparent; }}"
         )
 
     def task_star_style(self, active: bool) -> str:
@@ -743,7 +810,7 @@ class TasksSectionMixin:
         c = self.colors
         return (
             f"QPushButton {{ background: {c['panel2']}; color: {c['muted']}; border: none; "
-            "border-radius: 8px; font-size: 11px; font-weight: 700; padding: 0 9px; }"
+            f"border-radius: {corner(8)}px; font-size: 11px; font-weight: 700; padding: 0 9px; }}"
             f"QPushButton:hover {{ background: {c['hover']}; color: {c['text']}; }}"
         )
 
@@ -752,7 +819,7 @@ class TasksSectionMixin:
         c = self.colors
         return (
             f"QCheckBox {{ color: {c['text_soft']}; spacing: 6px; font-size: 10px; }}"
-            f"QCheckBox::indicator {{ width: 15px; height: 15px; border: 1px solid {c['faint']}; border-radius: 5px; "
+            f"QCheckBox::indicator {{ width: 15px; height: 15px; border: 1px solid {c['faint']}; border-radius: {corner(5)}px; "
             f"background: {c['panel2']}; }}"
             f"QCheckBox::indicator:checked {{ background: {c['accent']}; border: 1px solid {c['accent']}; }}"
         )
@@ -762,6 +829,6 @@ class TasksSectionMixin:
         c = self.colors
         return (
             f"QLineEdit, QDateEdit, QTextEdit {{ background: {c['panel']}; color: {c['text_soft']}; "
-            f"border: 1px solid {c['border']}; border-radius: 9px; padding: 6px 8px; font-size: 10px; }}"
+            f"border: 1px solid {c['border']}; border-radius: {corner(9)}px; padding: 6px 8px; font-size: 10px; }}"
             f"QDateEdit::drop-down {{ border: none; width: 18px; }}"
         )

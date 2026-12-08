@@ -85,6 +85,7 @@ class NotificationScheduler:
 
     JUMP_THRESHOLD = timedelta(seconds=90)
     CATCHUP_WINDOW = timedelta(minutes=10)
+    MAX_SKIPPED_DAYS = 7
     REMINDER_SCAN_INTERVAL = 30
 
     def __init__(
@@ -166,7 +167,13 @@ class NotificationScheduler:
             if _snooze_due(alarm, now):
                 # 스누즈 시각은 사용자가 새로 정한 기한이므로 catch-up 창과 무관하게 발화한다.
                 alarm["snoozed_until"] = ""
-                alarm["last_triggered"] = today
+                # 스누즈는 이미 처리한 회차의 재알림이다. 자정을 넘긴 스누즈가 처리 날짜를
+                # 오늘로 덮으면 날짜 알람은 원래 날짜 회차를 다시 울리고, 반복 알람은 오늘
+                # 회차를 건너뛰므로 원래 회차의 처리 날짜를 유지한다.
+                if alarm.get("kind") == "date":
+                    alarm["last_triggered"] = str(alarm.get("date") or alarm.get("last_triggered") or today)
+                elif not alarm.get("last_triggered"):
+                    alarm["last_triggered"] = today
                 self._fire(alarm, missed)
                 continue
 
@@ -174,10 +181,8 @@ class NotificationScheduler:
                 self._scan_date_alarm(alarm, now, missed)
                 continue
 
-            if crossed_midnight and alarm.get("last_triggered") not in (yesterday.isoformat(), today):
-                due_yesterday = due_occurrence_on(alarm, yesterday)
-                if due_yesterday is not None and self.last_tick < due_yesterday <= now:
-                    self._handle_due(alarm, due_yesterday, now, missed)
+            if crossed_midnight:
+                self._scan_skipped_days(alarm, yesterday, now, missed)
 
             if alarm.get("last_triggered") == today:
                 continue  # 같은 날 이미 발화하거나 요약한 반복 알람
@@ -189,6 +194,25 @@ class NotificationScheduler:
 
         if missed:
             self._dispatch(self.on_alarms_missed, missed)
+
+    def _scan_skipped_days(self, alarm: dict, yesterday: date, now: datetime, missed: list[dict]) -> None:
+        """실행 중 절전·시각 전진으로 건너뛴 날들 중 가장 최근 회차 하나만 처리한다.
+
+        어제만 보면 금요일→월요일 같은 주말 넘김에서 주간 반복 알람이 요약에서도 빠진다.
+        반복은 최대 주 단위이므로 7일까지만 거슬러 본다.
+        """
+        assert self.last_tick is not None
+        first = max(self.last_tick.date(), now.date() - timedelta(days=self.MAX_SKIPPED_DAYS))
+        handled = str(alarm.get("last_triggered") or "")
+        day = yesterday
+        while day >= first:
+            if handled >= day.isoformat():
+                return
+            due = due_occurrence_on(alarm, day)
+            if due is not None and self.last_tick < due <= now:
+                self._handle_due(alarm, due, now, missed)
+                return
+            day -= timedelta(days=1)
 
     def _scan_date_alarm(self, alarm: dict, now: datetime, missed: list[dict]) -> None:
         """날짜 지정 알람은 한 번뿐이므로 그날이 지나도록 놓쳤으면 다음 기회에 요약한다."""

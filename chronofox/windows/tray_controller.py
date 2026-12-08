@@ -8,12 +8,16 @@ TrayController는 ``app``(FoxCalendarApp)을 받아 트레이 관련 상태(``ap
 
 from __future__ import annotations
 
+import logging
 from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+
+from chronofox.ui import app_ui
+from chronofox.ui.app_corners import corner
 
 if TYPE_CHECKING:
     from chronofox.windows.desktop_note_calendar import FoxCalendarApp
@@ -43,7 +47,7 @@ class TrayController:
         app.tray.activated.connect(self.handle_tray_activated)
         app.tray.show()
 
-    def tray_menu_style(self) -> str:
+    def tray_menu_style(self, *, item_vertical_padding: int = 5) -> str:
         """트레이 메뉴 QSS 스타일 문자열을 만듭니다."""
         c = self.app.colors
 
@@ -69,14 +73,14 @@ class TrayController:
             f"  background-color: {bg_color}; "
             f"  color: {text_color}; "
             f"  border: 1px solid {border_color}; "
-            f"  border-radius: 10px; "
+            f"  border-radius: {corner(10)}px; "
             f"  padding: 4px; "
             f"  font-size: 13px; "
             f"}} "
             f"QMenu::item {{ "
-            f"  padding: 5px 36px 5px 6px; "
+            f"  padding: {item_vertical_padding}px 36px {item_vertical_padding}px 6px; "
             f"  margin: 1px 2px; "
-            f"  border-radius: 5px; "
+            f"  border-radius: {corner(5)}px; "
             f"  background: transparent; "
             f"}} "
             f"QMenu::item:selected {{ "
@@ -206,9 +210,17 @@ class TrayController:
     def quit_from_tray(self) -> None:
         """트레이 메뉴에서 앱을 종료합니다."""
         app = self.app
-        app.force_quit = True
-        # 복원 직후에는 옛 메모리 상태로 디스크 복원본을 덮어쓰지 않는다.
         if not getattr(app, "skip_exit_flush", False):
-            app.persist_open_windows()
-            app.save()
+            failed = False
+            try:
+                app.persist_open_windows()
+            except OSError:
+                logging.getLogger(__name__).exception("save before quit failed")
+                failed = True
+            if failed or app.window_manager.has_unsaved_editors():
+                if not app_ui.confirm_discard_unsaved(app.tr, "editor.save_failed.quit", "저장하지 않고 종료"):
+                    return
+                # Qt는 이 뒤에도 각 창의 closeEvent와 aboutToQuit에서 저장을 시도한다.
+                app.skip_exit_flush = True
+        app.force_quit = True
         QApplication.quit()

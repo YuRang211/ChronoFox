@@ -5,12 +5,14 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QPoint, QTimer
 from PySide6.QtWidgets import QApplication, QWidget
 
+from chronofox.core.app_constants import SAVE_DEBOUNCE_MS
 from chronofox.detail_schedule import DetailScheduleWindow
 from chronofox.ui.app_ui import clamp_window_position, geometry_string
 from chronofox.windows.memo_window import StickyMemoWindow
@@ -26,6 +28,8 @@ class WindowManager:
 
     def __init__(self, app: FoxCalendarApp) -> None:
         self.app = app
+        self._memo_config_timer: QTimer | None = None
+        self._memo_config_dirty = False
 
     # 일정
     def open_schedule_near(self, day) -> None:
@@ -154,6 +158,13 @@ class WindowManager:
     def open_memo(self, memo_id: str, geometry: str | None = None) -> None:
         """기존 메모 창을 엽니다."""
         app = self.app
+        hub = getattr(app, "detail_window", None)
+        if hub is not None and hub.has_archive_draft(memo_id):
+            hub.show_section("archive", memo_id)
+            hub.show()
+            hub.raise_()
+            hub.activateWindow()
+            return
         if memo_id in app.memo_windows and app.memo_windows[memo_id].isVisible():
             app.memo_windows[memo_id].raise_()
             return
@@ -185,22 +196,60 @@ class WindowManager:
         titles = dict(app.store.get("memo_titles", {}))
         titles.pop(memo_id, None)
         app.store.set("memo_titles", titles)
-        open_memos = dict(app.store.get("open_memos", {}))
-        open_memos.pop(memo_id, None)
-        app.store.set("open_memos", open_memos)
-        app.save()
+        self.forget_open_memo(memo_id, flush=True)
 
-    def remember_open_memo(self, memo_id: str, geometry: str) -> None:
-        """열린 메모 창을 다음 실행 때 복원할 목록에 기록합니다."""
+    def remember_open_memo(self, memo_id: str, geometry: str, *, flush: bool = False) -> None:
+        """최신 창 위치를 반영하고 열린 메모들의 설정 쓰기를 함께 예약합니다."""
         app = self.app
-        app.store.get("open_memos", {})[memo_id] = geometry
-        app.save()
+        if getattr(app, "skip_exit_flush", False):
+            return
+        open_memos = app.store.get("open_memos", {})
+        changed = open_memos.get(memo_id) != geometry
+        if changed:
+            app.store.set("open_memos", {**open_memos, memo_id: geometry}, notify_topic=None)
+        if changed or flush:
+            self._queue_memo_config(flush=flush)
 
-    def forget_open_memo(self, memo_id: str) -> None:
-        """닫힌 메모 창을 복원 목록에서 제거합니다."""
+    def forget_open_memo(self, memo_id: str, *, flush: bool = False) -> None:
+        """닫힌 메모 창을 복원 목록에서 제거하고 즉시 기록합니다."""
         app = self.app
-        app.store.get("open_memos", {}).pop(memo_id, None)
-        app.save()
+        if getattr(app, "skip_exit_flush", False):
+            return
+        open_memos = app.store.get("open_memos", {})
+        if memo_id in open_memos:
+            updated = dict(open_memos)
+            del updated[memo_id]
+            app.store.set("open_memos", updated, notify_topic=None)
+            flush = True
+        if flush:
+            self._queue_memo_config(flush=True)
+
+    def _queue_memo_config(self, *, flush: bool) -> None:
+        self._memo_config_dirty = True
+        if flush:
+            self._flush_memo_config()
+            return
+        if self._memo_config_timer is None:
+            self._memo_config_timer = QTimer(self.app)
+            self._memo_config_timer.setSingleShot(True)
+            self._memo_config_timer.timeout.connect(self._autosave_memo_config)
+        self._memo_config_timer.start(SAVE_DEBOUNCE_MS)
+
+    def _autosave_memo_config(self) -> None:
+        try:
+            self._flush_memo_config()
+        except OSError:
+            logging.getLogger(__name__).exception("deferred memo configuration save failed")
+
+    def _flush_memo_config(self) -> None:
+        if self._memo_config_dirty and not getattr(self.app, "skip_exit_flush", False):
+            self.app.store.save_config()
+        self._clear_memo_config_queue()
+
+    def _clear_memo_config_queue(self) -> None:
+        if self._memo_config_timer is not None and self._memo_config_timer.isActive():
+            self._memo_config_timer.stop()
+        self._memo_config_dirty = False
 
     def persist_open_memos(self) -> None:
         """종료 직전에 열린 메모의 내용과 위치를 한 번 더 저장합니다.
@@ -213,26 +262,65 @@ class WindowManager:
         for _memo_id, window in list(app.memo_windows.items()):
             if window.isVisible():
                 window.save_now()
-        app.save()
+        self._flush_memo_config()
 
-    def persist_open_windows(self) -> None:
-        """백업, 내보내기, 종료 전에 열린 편집창의 대기 중인 저장을 모두 반영합니다.
-
-        복원 직후에는 메모와 일정창의 옛 상태가 복원본을 덮지 않도록 건너뜁니다.
-        """
+    def persist_open_windows(self, *, include_hub_drafts: bool = True) -> None:
+        """열린 편집창을 저장하며, 숨기기에서는 허브의 명시적 저장 초안을 제외합니다."""
         app = self.app
         if getattr(app, "skip_exit_flush", False):
             return
         tools_window = getattr(app, "clock_tools_window", None)
         if tools_window is not None:
             app.store.set("clock_tools_geometry", geometry_string(tools_window), notify_topic=None)
-        for _memo_id, window in list(app.memo_windows.items()):
-            if window.isVisible():
-                window.save_now()
-        for _day_text, window in list(app.schedule_windows.items()):
-            if window.isVisible():
-                window.save_now()
+        first_error = None
+        for window in [*app.memo_windows.values(), *app.schedule_windows.values()]:
+            if not window.isVisible():
+                continue
+            try:
+                if window.save_now() is False:
+                    raise OSError(app.tr("editor.save_failed.read_only", "저장 보호 모드에서는 편집 내용을 저장할 수 없습니다."))
+            except OSError as error:
+                # 한 창의 오류가 다른 창에서 저장할 수 있는 초안까지 버리게 해서는 안 된다.
+                if first_error is None:
+                    first_error = error
+        hub = getattr(app, "detail_window", None)
+        if include_hub_drafts and hub is not None:
+            try:
+                hub.persist_archive_drafts()
+            except OSError as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
         app.save()
+        self._clear_memo_config_queue()
+
+    def persist_open_schedules(self) -> None:
+        """ICS에 포함할 일정창의 최신 편집만 저장합니다."""
+        app = self.app
+        if getattr(app, "skip_exit_flush", False):
+            return
+        first_error = None
+        for window in list(app.schedule_windows.values()):
+            if not window.isVisible():
+                continue
+            try:
+                if window.save_now() is False:
+                    raise OSError(app.tr("editor.save_failed.read_only", "저장 보호 모드에서는 편집 내용을 저장할 수 없습니다."))
+            except OSError as error:
+                if first_error is None:
+                    first_error = error
+        if first_error is not None:
+            raise first_error
+
+    def has_unsaved_editors(self) -> bool:
+        """열린 메모·일정창 중 저장되지 못한 편집이 있는지 반환합니다."""
+        app = self.app
+        hub = getattr(app, "detail_window", None)
+        if hub is not None and hub.has_unsaved_memos():
+            return True
+        windows = [*app.memo_windows.values(), *app.schedule_windows.values()]
+        return any(window.isVisible() and window.has_unsaved_changes() for window in windows)
 
     def recall_hidden_memos(self) -> None:
         """복원 대상 메모를 달력 근처로 다시 모아 화면 밖 메모를 회수합니다."""

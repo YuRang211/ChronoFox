@@ -8,6 +8,7 @@ from typing import Protocol
 from PySide6.QtCore import Qt, QTime
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from chronofox.ui.app_corners import corner
 from chronofox.ui.app_widgets import Switch
 
 
@@ -60,7 +61,7 @@ class AlarmRow(QWidget):
         layout.setContentsMargins(16, 10, 14, 10)
         layout.setSpacing(2)
         self.setStyleSheet(
-            f"AlarmRow {{ background: {c['panel2']}; border: none; border-radius: 14px; }}"
+            f"AlarmRow {{ background: {c['panel2']}; border: none; border-radius: {corner(14)}px; }}"
             f"QPushButton {{ background: transparent; color: {c['muted']}; border: none; font-size: 11px; font-weight: 700; }}"
             f"QPushButton:hover {{ color: {c['accent']}; }}"
         )

@@ -13,6 +13,7 @@ from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLayout, QWidget
 
 from chronofox.core.today_logic import TodayGroup, build_today_summary
+from chronofox.ui.app_corners import corner
 from chronofox.ui.app_theme import DANGER_COLOR
 from chronofox.ui.app_ui import app_font, clear_layout, meta_segments_html
 
@@ -74,10 +75,11 @@ class TodaySectionMixin:
 
     def today_summary(self):
         """T-D1: 순수 함수 결과를 계산합니다(그리기는 전부 이 값만 본다)."""
+        today = date.today()
         return build_today_summary(
             plans=self.app.store.plans(),
-            tasks=self.app.task_service.tasks(),
-            today=date.today(),
+            tasks=self.app.task_service.occurrence_rows(today, through=today),
+            today=today,
         )
 
     def refresh_today_view(self) -> None:
@@ -140,7 +142,7 @@ class TodaySectionMixin:
         row.setObjectName("todayRow")
         row.setCursor(Qt.PointingHandCursor)
         row.setStyleSheet(
-            f"QFrame#todayRow {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 10px; }}"
+            f"QFrame#todayRow {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: {corner(10)}px; }}"
             f"QFrame#todayRow:hover {{ border: 1px solid {c['accent']}; }}"
         )
         layout = QHBoxLayout(row)

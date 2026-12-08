@@ -9,11 +9,17 @@ from pathlib import Path
 # PACKAGE_DIR은 패키지 자원, REPO_ROOT는 소스 실행용 진입점 경로의 기준이다.
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_DIR = Path(__file__).resolve().parents[1]
+NATIVE_CORE_DLL = (
+    PACKAGE_DIR / "native" / "chronofox_core.dll"
+    if getattr(sys, "frozen", False)
+    else REPO_ROOT / "out" / "native-core" / "release" / "chronofox_core.dll"
+)
+RUST_TEST_MEMO_EXE = REPO_ROOT / "out" / "rust-test-memo" / "release" / "chronofox-test-memo.exe"
 
 APP_NAME = "크로노폭스"
 APP_NAME_EN = "ChronoFox"
 # 앱 표시 버전의 단일 출처다. 패키징 파일은 릴리스 스크립트가 동기 검증한다.
-APP_VERSION = "0.8.11"
+APP_VERSION = "0.9.0"
 
 
 def is_portable_runtime(*, executable: Path | None = None, frozen: bool | None = None) -> bool:

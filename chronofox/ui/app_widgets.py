@@ -6,6 +6,7 @@ from PySide6.QtCore import QPoint, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QComboBox, QFrame, QGraphicsEffect, QPushButton, QWidget
 
+from chronofox.ui.app_corners import corner
 from chronofox.ui.app_icons import ICON_CANVAS, paint_icon
 from chronofox.ui.app_resize import CornerResizeHandle, ResizeHandle
 from chronofox.ui.app_ui import app_font
@@ -28,7 +29,8 @@ class _RoundedContentEffect(QGraphicsEffect):
         edge.setPen(Qt.NoPen)
         edge.setBrush(Qt.white)
         frame = self.parent()
-        edge.drawRoundedRect(QRectF(frame.rect()).translated(-offset), frame.radius, frame.radius)
+        radius = corner(frame.radius)
+        edge.drawRoundedRect(QRectF(frame.rect()).translated(-offset), radius, radius)
         edge.end()
         composite = QPainter(result)
         composite.setCompositionMode(QPainter.CompositionMode_DestinationIn)
@@ -95,11 +97,11 @@ class RoundedWindow(QWidget):
             shadow_color.setAlpha(alpha)
             shadow_path = QPainterPath()
             shadow_rect = rect.adjusted(-spread, -spread + offset_y, spread, spread + offset_y)
-            shadow_path.addRoundedRect(shadow_rect, self.radius + spread, self.radius + spread)
+            shadow_path.addRoundedRect(shadow_rect, corner(self.radius + spread), corner(self.radius + spread))
             painter.fillPath(shadow_path, shadow_color)
 
         path = QPainterPath()
-        path.addRoundedRect(rect, self.radius, self.radius)
+        path.addRoundedRect(rect, corner(self.radius), corner(self.radius))
         painter.setPen(Qt.NoPen)
         painter.fillPath(path, bg)
         if self.draw_window_border:
@@ -107,7 +109,7 @@ class RoundedWindow(QWidget):
             border.setAlpha(35 if is_dark else 160)
             painter.setPen(QPen(border, 0.6 if is_dark else 1.0))
             painter.setBrush(Qt.NoBrush)
-            painter.drawRoundedRect(rect, self.radius, self.radius)
+            painter.drawRoundedRect(rect, corner(self.radius), corner(self.radius))
 
     def position_resize_handle(self) -> None:
         """리사이즈 핸들을 창 우측 하단 모서리에 배치합니다."""
@@ -193,7 +195,7 @@ class IconButton(QPushButton):
         """현재 상태에 맞춰 스타일을 다시 적용합니다."""
         self.setStyleSheet(
             "QPushButton { border: none; background: transparent; }"
-            f"QPushButton:hover {{ background: {self.colors.get('button_hover', self.colors['panel2'])}; border-radius: 6px; }}"
+            f"QPushButton:hover {{ background: {self.colors.get('button_hover', self.colors['panel2'])}; border-radius: {corner(6)}px; }}"
         )
 
     def paintEvent(self, event) -> None:
@@ -291,7 +293,7 @@ class ThemeButton(QPushButton):
         if self.isChecked() or self.underMouse():
             painter.setPen(QPen(QColor(c["border"]), 1 if self.isChecked() else 0))
             painter.setBrush(QColor(c["panel2"]))
-            painter.drawRoundedRect(rect, 10, 10)
+            painter.drawRoundedRect(rect, corner(10), corner(10))
 
         icon_color = QColor(c["text"] if self.isChecked() else c["muted"])
         text_color = QColor(c["text"] if self.isChecked() else c["muted"])

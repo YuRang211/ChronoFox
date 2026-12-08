@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from chronofox.ui.app_corners import corner
 from chronofox.ui.app_styles import thin_scrollbar_style
 
 
@@ -12,9 +13,9 @@ class ClockStyleMixin:
         """탭 버튼 QSS 스타일 문자열을 만듭니다."""
         c = self.colors
         return (
-            f"QTabWidget::pane {{ border: 1px solid {c['border']}; border-radius: 9px; background: {c['panel']}; }}"
-            f"QTabBar::tab {{ color: {c['muted']}; padding: 7px 12px; border: 1px solid transparent; border-radius: 7px; }}"
-            f"QTabBar::tab:selected {{ color: {c['text']}; background: {c['panel2']}; border: 1px solid {c['border']}; border-radius: 7px; }}"
+            f"QTabWidget::pane {{ border: 1px solid {c['border']}; border-radius: {corner(9)}px; background: {c['panel']}; }}"
+            f"QTabBar::tab {{ color: {c['muted']}; padding: 7px 12px; border: 1px solid transparent; border-radius: {corner(7)}px; }}"
+            f"QTabBar::tab:selected {{ color: {c['text']}; background: {c['panel2']}; border: 1px solid {c['border']}; border-radius: {corner(7)}px; }}"
         )
 
     def header_frame_style(self) -> str:
@@ -30,7 +31,7 @@ class ClockStyleMixin:
         c = self.colors
         return (
             f"QFrame#clockFooterNav {{ background: {c['panel']}; border-top: 1px solid {c['border']}; "
-            "border-bottom-left-radius: 14px; border-bottom-right-radius: 14px; }}"
+            f"border-bottom-left-radius: {corner(14)}px; border-bottom-right-radius: {corner(14)}px; }}}}"
         )
 
     def input_style(self) -> str:
@@ -38,7 +39,7 @@ class ClockStyleMixin:
         c = self.colors
         return (
             f"QSpinBox {{ background: {c['panel2']}; color: {c['text']}; border: none; "
-            "border-radius: 9px; padding: 8px 10px; font-size: 18px; font-weight: 700; }}"
+            f"border-radius: {corner(9)}px; padding: 8px 10px; font-size: 18px; font-weight: 700; }}}}"
             f"QSpinBox:hover {{ background: {c['panel']}; border: 1px solid {c['border']}; }}"
             "QSpinBox::up-button, QSpinBox::down-button { width: 0; height: 0; border: none; }"
         )
@@ -48,10 +49,10 @@ class ClockStyleMixin:
         c = self.colors
         return (
             f"QTimeEdit {{ background: {c['panel2']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 8px; padding: 7px 18px 7px 8px; }}"
+            f"border-radius: {corner(8)}px; padding: 7px 18px 7px 8px; }}}}"
             f"QTimeEdit:hover {{ background: {c['panel']}; border-color: {c['accent']}; }}"
-            f"QTimeEdit::up-button {{ subcontrol-origin: border; subcontrol-position: top right; width: 16px; border-left: 1px solid {c['border']}; border-bottom: 1px solid {c['border']}; border-top-right-radius: 8px; }}"
-            f"QTimeEdit::down-button {{ subcontrol-origin: border; subcontrol-position: bottom right; width: 16px; border-left: 1px solid {c['border']}; border-bottom-right-radius: 8px; }}"
+            f"QTimeEdit::up-button {{ subcontrol-origin: border; subcontrol-position: top right; width: 16px; border-left: 1px solid {c['border']}; border-bottom: 1px solid {c['border']}; border-top-right-radius: {corner(8)}px; }}"
+            f"QTimeEdit::down-button {{ subcontrol-origin: border; subcontrol-position: bottom right; width: 16px; border-left: 1px solid {c['border']}; border-bottom-right-radius: {corner(8)}px; }}"
         )
 
     def date_input_style(self) -> str:
@@ -59,7 +60,7 @@ class ClockStyleMixin:
         c = self.colors
         return (
             f"QDateEdit {{ background: {c['panel2']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 8px; padding: 7px 10px; }}"
+            f"border-radius: {corner(8)}px; padding: 7px 10px; }}}}"
             f"QDateEdit:hover {{ background: {c['panel']}; border-color: {c['accent']}; }}"
             "QDateEdit::drop-down { border: none; width: 18px; }"
         )
@@ -69,7 +70,7 @@ class ClockStyleMixin:
         c = self.colors
         return (
             f"QComboBox {{ background: {c['panel2']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 8px; padding: 7px 10px; }}"
+            f"border-radius: {corner(8)}px; padding: 7px 10px; }}}}"
             f"QComboBox:hover {{ background: {c['panel']}; border-color: {c['accent']}; }}"
             "QComboBox::drop-down { border: none; width: 20px; }"
             f"QAbstractItemView {{ background: {c['panel']}; color: {c['text']}; selection-background-color: {c['accent']}; }}"
@@ -80,7 +81,7 @@ class ClockStyleMixin:
         c = self.colors
         return (
             f"QLineEdit {{ background: {c['panel2']}; color: {c['text']}; border: 1px solid {c['border']}; "
-            "border-radius: 8px; padding: 7px 10px; }}"
+            f"border-radius: {corner(8)}px; padding: 7px 10px; }}}}"
             f"QLineEdit:hover {{ background: {c['panel']}; border-color: {c['accent']}; }}"
         )
 
@@ -104,14 +105,14 @@ class ClockStyleMixin:
     def editor_style(self) -> str:
         """편집기 영역 QSS 스타일 문자열을 만듭니다."""
         c = self.colors
-        return f"QFrame#alarmEditor {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 12px; }}"
+        return f"QFrame#alarmEditor {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: {corner(12)}px; }}"
 
     def button_style(self) -> str:
         """버튼 QSS 스타일 문자열을 만듭니다."""
         c = self.colors
         return (
             f"QPushButton {{ background: {c['panel2']}; color: {c['text']}; border: none; "
-            "border-radius: 7px; padding: 7px 12px; font-weight: 600; }}"
+            f"border-radius: {corner(7)}px; padding: 7px 12px; font-weight: 600; }}}}"
             f"QPushButton:hover {{ background: {c['border']}; }}"
         )
 
@@ -145,12 +146,12 @@ class ClockStyleMixin:
         if primary:
             return (
                 f"QPushButton {{ background: {c['accent']}; color: white; border: none; "
-                "border-radius: 10px; font-size: 16px; font-weight: 700; }}"
+                f"border-radius: {corner(10)}px; font-size: 16px; font-weight: 700; }}}}"
                 f"QPushButton:hover {{ background: {c['accent']}; }}"
             )
         return (
             f"QPushButton {{ background: {c['panel2']}; color: {c['text']}; border: none; "
-            "border-radius: 10px; font-size: 15px; font-weight: 700; }}"
+            f"border-radius: {corner(10)}px; font-size: 15px; font-weight: 700; }}}}"
             f"QPushButton:hover {{ background: {c['border']}; }}"
         )
 

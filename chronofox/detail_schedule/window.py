@@ -7,12 +7,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import logging
+from collections.abc import Iterator
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import Qt, QTimer
 
 from chronofox.core.app_constants import APP_NAME, SEARCH_DEBOUNCE_MS
+from chronofox.ui import app_ui
 from chronofox.ui.app_i18n import TrMixin
 from chronofox.ui.app_styles import thin_scrollbar_style
 from chronofox.ui.app_ui import parse_geometry
@@ -31,6 +35,30 @@ from .widgets import SCROLLBAR_WIDTH, WEEKDAY_KEYS_SUNDAY_FIRST, MiniCalendar, _
 
 if TYPE_CHECKING:
     from chronofox.windows.desktop_note_calendar import FoxCalendarApp
+
+
+class _PlanIndex:
+    """일정의 날짜를 한 번만 해석해 날짜별 조회에 재사용합니다.
+
+    시작·종료의 시간대 혼합 비교는 실제로 표시되는 날짜에서만 일어나야 하므로 보정은 조회 때 합니다.
+    """
+
+    __slots__ = ("long_rows", "rows", "timed_by_day")
+
+    def __init__(self, plans: list[dict]) -> None:
+        self.rows: list[tuple[dict, datetime, datetime | None]] = []
+        self.long_rows: list[tuple[dict, datetime, datetime | None]] = []
+        self.timed_by_day: dict[date, list[tuple[dict, datetime, datetime | None]]] = {}
+        for plan in plans:
+            start_dt = _parse_dt(plan.get("start", ""))
+            if start_dt is None:
+                continue
+            row = (plan, start_dt, _parse_dt(plan.get("end", "")))
+            self.rows.append(row)
+            if plan.get("kind") == "long":
+                self.long_rows.append(row)
+            else:
+                self.timed_by_day.setdefault(start_dt.date(), []).append(row)
 
 
 class DetailScheduleWindow(
@@ -52,7 +80,7 @@ class DetailScheduleWindow(
         ("tasks", "detail.nav.tasks", "해야 할 일", "tasks"),
         ("week", "detail.nav.week", "주간", "calendar"),
         ("alarms", "detail.nav.alarms", "알람", "bell"),
-        ("archive", "detail.nav.archive", "보관", "archive"),
+        ("archive", "detail.nav.archive", "메모", "memo"),
         ("settings", "detail.nav.settings", "설정", "settings"),
     ]
     # show_section()이 받는 유효 kind 전체 집합 — 잘못된 kind는 "week"로 안전 대체한다.
@@ -69,6 +97,11 @@ class DetailScheduleWindow(
             app.store.set("detail_view_mode", "week")
             app.save()
         self.section = "week"
+        self._archive_selected = None
+        self._archive_query = ""
+        self._archive_error = ""
+        self._archive_entries = {}
+        self._archive_drafts = {}
         # 섹션별 빌드가 완료될 때까지 딥링크 대상을 보존한다.
         self.pending_target = None
         # 재사용한 알람 CRUD 믹스인의 host 계약을 충족한다.
@@ -92,17 +125,14 @@ class DetailScheduleWindow(
         self.search_timer.timeout.connect(self.refresh_search_results)
         self.setWindowTitle(self.window_title_text())
         self.setWindowIcon(app.icon)
-        width, height, x, y = parse_geometry(app.store.get("detail_geometry", "1040x720+120+50"), (1040, 720, 120, 50))
-        self.setGeometry(x, y, width, height)
-        self.setMinimumSize(960, 620)
-        self._hub_size = self.size()
-        settings_geometry = app.store.get("detail_settings_geometry", "820x620+0+0")
-        settings_width, settings_height, _, _ = parse_geometry(
-            settings_geometry if isinstance(settings_geometry, str) else "", (820, 620, 0, 0)
+        hub_geometry = app.store.get("detail_geometry")
+        width, height, x, y = parse_geometry(
+            hub_geometry if isinstance(hub_geometry, str) else "", (1040, 720, 120, 50)
         )
-        self._settings_size = QSize(max(820, settings_width), max(620, settings_height))
-        self._sizing_settings = False
-        self._settings_size_used = False
+        self.setGeometry(x, y, width, height)
+        # 설정을 포함한 모든 섹션이 한 크기를 공유해 탭 전환 때 창이 튀지 않게 한다.
+        # 이전 버전의 detail_settings_geometry는 사용자 파일에 남아도 읽지 않는다.
+        self.setMinimumSize(960, 620)
         self.build_ui()
         # 데이터 구독은 closeEvent에서 대칭 해제해 죽은 위젯 콜백을 막는다.
         app.store.subscribe("plans", self.refresh_events)
@@ -112,6 +142,7 @@ class DetailScheduleWindow(
         app.store.subscribe("config", self.refresh_side_panel)
         app.store.subscribe("day", self.on_day_changed)
         app.store.subscribe("memo_windows", self.refresh_archive_activity)
+        app.store.subscribe("memo_content", self.refresh_archive_view)
 
     # i18n -----------------------------------------------------------------
     def window_title_text(self) -> str:
@@ -164,16 +195,28 @@ class DetailScheduleWindow(
         )
 
     # plan helpers ---------------------------------------------------------
+    _plan_index: _PlanIndex | None = None
+
+    @contextlib.contextmanager
+    def plan_index_scope(self) -> Iterator[None]:
+        """이 범위의 일정 조회가 같은 해석 결과를 쓰게 합니다. 중첩되면 바깥 결과를 재사용합니다."""
+        if self._plan_index is not None:
+            yield
+            return
+        self._plan_index = _PlanIndex(self.app.store.plans())
+        try:
+            yield
+        finally:
+            self._plan_index = None
+
+    def _current_plan_index(self) -> _PlanIndex:
+        return self._plan_index if self._plan_index is not None else _PlanIndex(self.app.store.plans())
+
     def timed_plans_for_day(self, day: date) -> list[tuple[dict, datetime, datetime]]:
         """특정 날짜의 시간 지정 계획 목록을 반환합니다."""
         rows: list[tuple[dict, datetime, datetime]] = []
-        for plan in self.app.store.plans():
-            if plan.get("kind") == "long":
-                continue
-            start_dt = _parse_dt(plan.get("start", ""))
-            if start_dt is None or start_dt.date() != day:
-                continue
-            end_dt = _parse_dt(plan.get("end", "")) or (start_dt + timedelta(hours=1))
+        for plan, start_dt, parsed_end in self._current_plan_index().timed_by_day.get(day, ()):
+            end_dt = parsed_end or (start_dt + timedelta(hours=1))
             if end_dt <= start_dt:
                 end_dt = start_dt + timedelta(minutes=30)
             rows.append((plan, start_dt, end_dt))
@@ -183,26 +226,16 @@ class DetailScheduleWindow(
     def all_day_plans_for_day(self, day: date) -> list[dict]:
         """특정 날짜의 종일 계획 목록을 반환합니다."""
         rows: list[dict] = []
-        for plan in self.app.store.plans():
-            if plan.get("kind") != "long":
-                continue
-            start_dt = _parse_dt(plan.get("start", ""))
-            end_dt = _parse_dt(plan.get("end", "")) or start_dt
-            if start_dt is None or end_dt is None:
-                continue
-            if start_dt.date() <= day <= end_dt.date():
+        for plan, start_dt, parsed_end in self._current_plan_index().long_rows:
+            if start_dt.date() <= day <= (parsed_end or start_dt).date():
                 rows.append(plan)
         return rows
 
     def plans_intersecting_day(self, day: date) -> list[dict]:
         """특정 날짜와 겹치는 계획 목록을 반환합니다."""
         rows: list[tuple[dict, datetime]] = []
-        for plan in self.app.store.plans():
-            start_dt = _parse_dt(plan.get("start", ""))
-            end_dt = _parse_dt(plan.get("end", "")) or start_dt
-            if start_dt is None or end_dt is None:
-                continue
-            if start_dt.date() <= day <= end_dt.date():
+        for plan, start_dt, parsed_end in self._current_plan_index().rows:
+            if start_dt.date() <= day <= (parsed_end or start_dt).date():
                 rows.append((plan, start_dt))
         rows.sort(key=lambda row: row[1])
         return [plan for plan, _ in rows]
@@ -252,9 +285,8 @@ class DetailScheduleWindow(
         """다가오는 계획 목록을 반환합니다."""
         now = datetime.now()
         rows: list[tuple[dict, datetime]] = []
-        for plan in self.app.store.plans():
-            start_dt = _parse_dt(plan.get("start", ""))
-            if start_dt is None or start_dt < now:
+        for plan, start_dt, _parsed_end in self._current_plan_index().rows:
+            if start_dt < now:
                 continue
             rows.append((plan, start_dt))
         rows.sort(key=lambda row: row[1])
@@ -315,25 +347,11 @@ class DetailScheduleWindow(
                 self.consume_alarms_target()
             elif kind == "settings":
                 self.consume_settings_target()
+            elif kind == "archive":
+                self.consume_archive_target()
             return
         self.section = kind
         self.build_ui()
-
-    def apply_section_size(self, previous_size: QSize) -> None:
-        """설정과 일반 허브의 크기를 분리하며 단순 재빌드에서는 변경하지 않는다."""
-        settings = self.section == "settings"
-        self.setMinimumSize(820 if settings else 960, 620)
-        if settings == self._sizing_settings:
-            return
-        if settings:
-            self._hub_size = previous_size
-            target = self._settings_size
-            self._settings_size_used = True
-        else:
-            self._settings_size = previous_size
-            target = self._hub_size
-        self._sizing_settings = settings
-        self.resize(target)
 
     def _consume_week_date_target(self, target) -> bool:
         """target을 ISO 날짜로 해석해 focused_day를 옮긴다. 옮겼으면 True."""
@@ -451,6 +469,16 @@ class DetailScheduleWindow(
         )
 
     def closeEvent(self, event) -> None:
+        if not getattr(self.app, "skip_exit_flush", False):
+            try:
+                self.persist_archive_drafts()
+            except OSError:
+                logging.getLogger(__name__).exception("memo tab save failed while closing")
+                if not getattr(self.app, "force_quit", False) and not app_ui.confirm_discard_unsaved(
+                    self.tr, "editor.save_failed.discard", "저장하지 않고 닫기"
+                ):
+                    event.ignore()
+                    return
         # 창이 닫힌 뒤 표시 타이머와 외부 신호가 삭제된 위젯을 건드리지 않게 정리한다.
         popup = getattr(self, "task_history_popup", None)
         if popup is not None:
@@ -458,19 +486,14 @@ class DetailScheduleWindow(
         self.disconnect_update_controller()
         if self.task_editor_window is not None:
             self.task_editor_window.close()
-        if self.section == "settings":
-            self._settings_size = self.size()
-        else:
-            self._hub_size = self.size()
-        # 작은 설정 창으로 종료해도 주간/작업 화면의 저장 크기를 덮지 않는다.
-        position = f"+{self.x()}+{self.y()}"
-        hub_geometry = f"{self._hub_size.width()}x{self._hub_size.height()}{position}"
-        self.app.store.set("detail_geometry", hub_geometry, notify_topic=None)
-        if self._settings_size_used:
-            settings_geometry = f"{self._settings_size.width()}x{self._settings_size.height()}{position}"
-            self.app.store.set("detail_settings_geometry", settings_geometry, notify_topic=None)
-        self.app.store.set("detail_view_mode", self.view_mode)
-        self.app.save()
+        if not getattr(self.app, "skip_exit_flush", False):
+            hub_geometry = f"{self.width()}x{self.height()}+{self.x()}+{self.y()}"
+            self.app.store.set("detail_geometry", hub_geometry, notify_topic=None)
+            self.app.store.set("detail_view_mode", self.view_mode)
+            try:
+                self.app.save()
+            except OSError:
+                logging.getLogger(__name__).exception("hub geometry save failed while closing")
         self.app.store.unsubscribe("plans", self.refresh_events)
         self.app.store.unsubscribe("schedules", self.refresh_events)
         self.app.store.unsubscribe("tasks", self.refresh_events)
@@ -478,5 +501,6 @@ class DetailScheduleWindow(
         self.app.store.unsubscribe("config", self.refresh_side_panel)
         self.app.store.unsubscribe("day", self.on_day_changed)
         self.app.store.unsubscribe("memo_windows", self.refresh_archive_activity)
+        self.app.store.unsubscribe("memo_content", self.refresh_archive_view)
         self.app.detail_window = None
         super().closeEvent(event)
